@@ -1,12 +1,12 @@
 <div align="center">
 
-  <img src="crates/bh-app/icons/128x128.png" alt="Bihui Workshop" width="68" />
+  <img src="crates/bh-app/icons/128x128.png" alt="AxisInk" width="68" />
 
-  # Bihui Workshop (笔绘工坊)
+  # AxisInk (笔绘工坊)
 
   **A pure Rust + Tauri v2 desktop studio for single-line handwriting typesetting, vector/image toolpath generation, and pen-plotter CNC control**
 
-  [简体中文](README.md) · [Features](#features) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Fonts & Config](#fonts--runtime-configuration) · [HTTP API](#local-http-automation-api) · [Layout](#repository-layout) · [FAQ](#faq)
+  [简体中文](README.md) · [AxisInk Highlights](#axisink-highlights) · [Features](#features) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Fonts & Config](#fonts--runtime-configuration) · [HTTP API](#local-http-automation-api) · [Layout](#repository-layout) · [FAQ](#faq)
 
   ![License](https://img.shields.io/badge/License-GPL--3.0-blue.svg)
   ![Rust](https://img.shields.io/badge/Rust-Edition%202021-orange.svg)
@@ -14,7 +14,11 @@
   ![Workspace](https://img.shields.io/badge/Workspace-12%20Crates-0f766e.svg)
 </div>
 
-> **100% local, zero outbound networking, zero external runtime dependencies.** Built as a 12-crate Cargo workspace with no JVM or native C/C++ DLLs — covering single-line handwriting layout, Excel/Word extraction, LaTeX math typesetting, flowchart editing, SVG/DXF/PDF/image-to-path conversion, multi-firmware serial streaming, and a local loopback HTTP automation API.
+> **Runs locally and supports offline writing.** The 12 Rust crates handle single-line handwriting layout, document and spreadsheet extraction, LaTeX formulas, flowcharts, CAD/SVG/PDF toolpaths, serial control for multiple firmware families, and local HTTP automation.
+
+AxisInk builds on [samir2015dzh’s 笔绘工坊](https://github.com/samir2015dzh/bihui-workshop) with improvements to page positioning, stroke processing, and motion control for 金干 pen plotters. Thanks to the original author and all contributors.
+
+This independent repository was created on December 14, 2026, from upstream commit [62b6aec](https://github.com/samir2015dzh/bihui-workshop/tree/62b6aec65031f74834423c17054bdc2b543f8716) and retains the [GPL-3.0-or-later](LICENSE) license.
 
 ---
 
@@ -243,6 +247,15 @@ No commercial font files are bundled in this repository. Import `.gfont` files v
 
 **Q: How do I back up or move my profiles to another machine?**
 Use *Export Settings / Import Settings* in the app to bundle `~/.bihui-workshop/` into a portable ZIP archive (imports verify path safety and require the machine to be idle).
+
+---
+
+## AxisInk Highlights
+
+- **Page coordinates and travel limits** — Jog horizontally along X and vertically along Y. After saving the travel limits, realign the pen with the upper-left reference point when reconnecting. Mark the upper-left corner of the paper and AxisInk checks the stroke paths against the selected page template and travel limits.
+- **Stroke smoothing** — Add points along curves while preserving stroke order, endpoints, and sharp turns. Optional turn smoothing reduces abrupt changes in direction between short segments.
+- **Adjustable pen lift** — In Note mode, a stepper-driven pen lifts 3 mm between strokes by default. Set the distance to 0 for a full lift. Pausing, stopping normally, or finishing a job raises the pen fully. Resuming restores the previous pen state.
+- **Serial and motion experiments** — Lossless G-code compression removes redundant fields. Four built-in experiments help compare how segment density, command length, and writing speed affect elapsed time and show buffer availability on supported controllers.
 
 ---
 

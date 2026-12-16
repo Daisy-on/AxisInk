@@ -1,22 +1,12 @@
-# AxisInk
-
-AxisInk 是 Daisy-on 基于 [samir2015dzh 的笔绘工坊（Bihui Workshop）](https://github.com/samir2015dzh/bihui-workshop) 进行二次开发的写字机控制软件。感谢原作者及所有贡献者。
-
-本版以 [62b6aec](https://github.com/samir2015dzh/bihui-workshop/tree/62b6aec65031f74834423c17054bdc2b543f8716) 为基础，针对金干写字机调整了纸面轴向，加入导轨与纸张标定、越界检查和当前笔尖首笔对准。定制版于 2026-12-14 独立建仓，沿用 [GPL-3.0-or-later](LICENSE)。
-
-以下保留上游项目说明。程序界面和构建名称暂时沿用笔绘工坊。
-
----
-
 <div align="center">
 
-  <img src="crates/bh-app/icons/128x128.png" alt="Bihui Workshop" width="68" />
+  <img src="crates/bh-app/icons/128x128.png" alt="AxisInk" width="68" />
 
-  # 笔绘工坊 · Bihui Workshop
+  # 笔绘工坊 · AxisInk
 
   **纯 Rust + Tauri v2 构建的手写字库排版、矢量/图像刀路转换与写字机上位机工作室**
 
-  [English](README.en.md) · [核心功能](#核心功能) · [架构设计](#架构设计) · [快速开始](#快速开始) · [字库与配置](#字库与运行期配置) · [HTTP 接口](#本地-http-自动化接口) · [目录结构](#目录结构) · [常见问题](#常见问题)
+  [English](README.en.md) · [AxisInk 特色功能](#axisink-特色功能) · [核心功能](#核心功能) · [架构设计](#架构设计) · [快速开始](#快速开始) · [字库与配置](#字库与运行期配置) · [HTTP 接口](#本地-http-自动化接口) · [目录结构](#目录结构) · [常见问题](#常见问题)
 
   ![License](https://img.shields.io/badge/License-GPL--3.0-blue.svg)
   ![Rust](https://img.shields.io/badge/Rust-Edition%202021-orange.svg)
@@ -24,7 +14,11 @@ AxisInk 是 Daisy-on 基于 [samir2015dzh 的笔绘工坊（Bihui Workshop）](h
   ![Workspace](https://img.shields.io/badge/Workspace-12%20Crates-0f766e.svg)
 </div>
 
-> **纯本地、零外联、零外部运行时依赖。** 全工作区由 12 个独立 Rust crate 组成，不依赖 JVM 或 C/C++ 动态库；从单线手写排版、办公文档表格提取、LaTeX 公式与流程图、CAD/SVG/PDF 刀路转换，到多固件串口流控与本地 HTTP 自动化接口，全部在一套原生桌面程序内闭环完成。
+> **本地运行，支持离线书写。** 项目由 12 个 Rust crate 组成，支持单线手写排版、办公文档与表格提取、LaTeX 公式与流程图、CAD/SVG/PDF 刀路转换、多种固件的串口控制及本地 HTTP 自动化。
+
+AxisInk 基于 [samir2015dzh 的笔绘工坊](https://github.com/samir2015dzh/bihui-workshop) 二次开发，针对金干写字机改进了纸面定位、笔迹处理和书写控制。感谢原作者及所有贡献者。
+
+本项目以上游 [62b6aec](https://github.com/samir2015dzh/bihui-workshop/tree/62b6aec65031f74834423c17054bdc2b543f8716) 为基础，于 2026-12-14 独立建仓，沿用 [GPL-3.0-or-later](LICENSE)。
 
 ---
 
@@ -270,6 +264,15 @@ bihui-workshop/
 
 **Q：如何迁移或备份自己的机器参数和模板？**
 在设置面板中使用「导出软件设置 / 导入软件设置」即可将 `~/.bihui-workshop/` 打包为标准 ZIP 归档（导入时会自动校验压缩包路径安全性并检查机器处于空闲状态）。
+
+---
+
+## AxisInk 特色功能
+
+- **纸面坐标与边界保护**　按纸面方向控制横向 X 轴和纵向 Y 轴。保存导轨尺寸后，重连时对准左上基准即可恢复定位。纸张只需标记左上角，软件会结合信纸模板检查笔迹是否越界。
+- **笔迹平滑**　沿原有笔顺为曲线补点，保留起收笔和急转折。可选开启转向平滑，减少连续短线段之间的方向突变。
+- **可调短抬笔**　笔记书写时，步进笔控默认在笔画间抬起 3 mm，设为 0 可恢复全程抬笔。暂停、正常停止和完成时完全抬笔，继续书写时按暂停前的笔尖状态恢复。
+- **串口与运动实验**　支持无损压缩重复的 G-code 字段。内置四组实验，可对比线段密度、指令长度和书写速度对耗时的影响，并在固件支持时观察缓冲区状态。
 
 ---
 
