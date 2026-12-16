@@ -377,7 +377,7 @@ pub(crate) fn layout_utf16(ctx: &mut Ctx, t: &[u16], pi: &PageInfo, out: &mut Ve
                 let jitter = ctx.rng.jb.float_range(-fs.random_y, fs.random_y);
                 let gy = y + lg / 4.0_f32 * 3.0_f32 * fs.base_line + jitter * lg;
                 geom::translate(&mut p, gx, gy);
-                geom::simplify(&mut p, fs.simple);
+                crate::smoothing::finish(&mut p, fs, ctx.dpi);
                 out.push(p);
             }
             size_after[idx + 1] = out.len();

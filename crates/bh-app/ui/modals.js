@@ -3811,6 +3811,8 @@ export function openSettingsModal(ctx, initialSection, onUpdated) {
         p.fontsSet.randomRotate = [numOr(pane.querySelector("#fs-rt0").value, 0), numOr(pane.querySelector("#fs-rt1").value, 0)];
         p.fontsSet.randomXScale = [numOr(pane.querySelector("#fs-xs0").value, 1), numOr(pane.querySelector("#fs-xs1").value, 1)];
         p.fontsSet.randomYScale = [numOr(pane.querySelector("#fs-ys0").value, 1), numOr(pane.querySelector("#fs-ys1").value, 1)];
+        p.fontsSet.smoothTurns = pane.querySelector("#fs-turns").checked;
+        p.fontsSet.smoothing = Number(pane.querySelector("#fs-smooth").value);
         p.fontsSet.simple = Math.max(0, numOr(pane.querySelector("#fs-simp").value, 0));
       } else if (curSec === "firmware" && pane.querySelector("#fw-ox")) {
         if (isKat) {
@@ -3827,6 +3829,7 @@ export function openSettingsModal(ctx, initialSection, onUpdated) {
           p.settings.autoSetZero = pane.querySelector("#fw-autozero").checked;
           p.controller.autoSleep = pane.querySelector("#fw-autosleep").checked;
           p.settings.singleStep = pane.querySelector("#fw-singlestep").checked;
+          if (mKind === "Grbl") p.settings.compactGrbl = pane.querySelector("#fw-compact").checked;
         }
         p.settings.offsetX = numOr(pane.querySelector("#fw-ox").value, 0);
         p.settings.offsetY = numOr(pane.querySelector("#fw-oy").value, 0);
@@ -3855,6 +3858,7 @@ export function openSettingsModal(ctx, initialSection, onUpdated) {
           p.grbl.laserS = intOr(pane.querySelector("#fw-lasers").value, 1000);
           p.grbl.penUpPos = intOr(pane.querySelector("#fw-pup").value, 50);
           p.grbl.penDownPos = intOr(pane.querySelector("#fw-pdn").value, 0);
+          p.settings.noteLiftMm = pane.querySelector("#fw-note-lift").valueAsNumber;
           p.grbl.zOn = numOr(pane.querySelector("#fw-zon").value, 2);
           p.grbl.zOff = numOr(pane.querySelector("#fw-zoff").value, 0);
           p.grbl.zSpeed = Math.max(60, intOr(pane.querySelector("#fw-zspd").value, 2000));
@@ -4036,6 +4040,12 @@ export function openSettingsModal(ctx, initialSection, onUpdated) {
             <div class="field"><label>空格额外加宽 (mm)</label><input id="fs-spadd" type="number" step="0.1" value="${numOr(fs.spaceWidthAdd, 0)}" /></div>
             <div class="field"><label>制表符增量 (mm)</label><input id="fs-tabadd" type="number" step="0.5" value="${numOr(fs.tabWidthAdd, 0)}" /></div>
             <div class="field"><label>基线系数</label><input id="fs-base" type="number" step="0.05" value="${numOr(fs.baseLine, 1)}" /></div>
+            <div class="field" style="grid-column:1/-1">
+              <label for="fs-smooth">笔迹平滑 · 自适应补点　<output id="fs-level"></output></label>
+              <input id="fs-smooth" type="range" min="0" max="100" step="1" value="${numOr(fs.smoothing, 0)}" style="width:100%;accent-color:var(--primary)" />
+              <label><input type="checkbox" id="fs-turns" ${fs.smoothTurns ? "checked" : ""}/> 转向平滑（V4）</label>
+              <small>0% 沿用原简化。强度大于 0 时，勾选后在补点基础上微调连续笔画，单点最多移动 0.04 mm。取消勾选使用 V3。</small>
+            </div>
             <div class="field"><label>字形简化阈值</label><input id="fs-simp" type="number" step="0.05" value="${numOr(fs.simple, 0)}" /></div>
             <div class="field"><label>行首随机偏移 (mm)</label><input id="fs-rfp" type="number" step="0.2" value="${numOr(fs.randomFirstPos, 0)}" /></div>
             <div class="field"><label>上下基线随机抖动</label><input id="fs-ry" type="number" step="0.05" value="${numOr(fs.randomY, 0)}" /></div>
@@ -4067,6 +4077,14 @@ export function openSettingsModal(ctx, initialSection, onUpdated) {
             </div>
           </div>
         `;
+        const smoothing = pane.querySelector("#fs-smooth");
+        const showSmoothing = () => {
+          pane.querySelector("#fs-level").textContent = smoothing.value + "%";
+          pane.querySelector("#fs-turns").disabled = smoothing.valueAsNumber === 0;
+          pane.querySelector("#fs-simp").disabled = smoothing.valueAsNumber > 0;
+        };
+        smoothing.oninput = showSmoothing;
+        showSmoothing();
         const fillDeform = (sz, sp, rt, xs, ys) => {
           pane.querySelector("#fs-sz0").value = sz[0]; pane.querySelector("#fs-sz1").value = sz[1];
           pane.querySelector("#fs-sp0").value = sp[0]; pane.querySelector("#fs-sp1").value = sp[1];
@@ -4151,6 +4169,10 @@ export function openSettingsModal(ctx, initialSection, onUpdated) {
                 <div class="field" data-gvis="Servo,Servo_bachin"><label>舵机落笔位置</label><input id="fw-pdn" type="number" value="${intOr(p.grbl.penDownPos, 0)}" /></div>
                 <div class="field" data-gvis="Stepper"><label>步进落笔 Z (zOn)</label><input id="fw-zon" type="number" step="0.5" value="${numOr(p.grbl.zOn, 2)}" /></div>
                 <div class="field" data-gvis="Stepper"><label>步进抬笔 Z (zOff)</label><input id="fw-zoff" type="number" step="0.5" value="${numOr(p.grbl.zOff, 0)}" /></div>
+                <div class="field" data-gvis="Stepper"><label for="fw-note-lift">笔记 · 书写间抬笔行程 (mm)</label>
+                  <input id="fw-note-lift" type="number" min="0" step="0.1" required value="${numOr(p.settings.noteLiftMm, 3)}" />
+                  <small>从落笔位置向上抬。0 或达到全程时完全抬笔。纸面起伏时建议填 0。暂停、停止和结束均完全抬笔。</small>
+                </div>
                 <div class="field" data-gvis="Stepper"><label>Z 轴速度 (mm/min)</label><input id="fw-zspd" type="number" value="${intOr(p.grbl.zSpeed, 2000)}" /></div>
                 <div class="field-row" data-gvis="Servo" style="padding-top:18px;">
                   <label><input type="checkbox" id="fw-eco" ${p.grbl.ecoServo ? "checked" : ""}/> 节能舵机模式</label>
@@ -4185,6 +4207,7 @@ export function openSettingsModal(ctx, initialSection, onUpdated) {
             <div class="field-row" style="flex-wrap:wrap;gap:14px;">
               <label><input type="checkbox" id="fw-autozero" ${p.settings.autoSetZero ? "checked" : ""}/> 开始书写前自动以当前位置为零点</label>
               <label><input type="checkbox" id="fw-autosleep" ${p.controller.autoSleep ? "checked" : ""}/> 书写完成后自动释放电机</label>
+              ${mKind === "Grbl" ? `<label title="仅压缩笔记中连续的 XY 书写指令，保留抬落笔、空移和每笔首行。实验四单独设置。"><input type="checkbox" id="fw-compact" ${p.settings.compactGrbl ? "checked" : ""}/> 笔记 · 无损压缩 G-code（步进笔控）</label>` : ""}
               <label><input type="checkbox" id="fw-singlestep" ${p.settings.singleStep ? "checked" : ""}/> 逐行应答单步流控</label>
             </div>
           `}
@@ -4286,6 +4309,11 @@ export function openSettingsModal(ctx, initialSection, onUpdated) {
       if (bad) {
         bad.focus();
         return "有数字框为空或格式无效";
+      }
+      const lift = pane.querySelector("#fw-note-lift");
+      if (lift && lift.offsetParent !== null && !lift.validity.valid) {
+        lift.focus();
+        return "书写间抬笔行程请填非负数，精确到 0.1 mm";
       }
       if (curSec === "fontset" && pane.querySelector("#fs-sz0")) {
         const pairs = [

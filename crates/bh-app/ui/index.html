@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>笔绘工坊</title>
+  <title>画布</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -12,9 +12,9 @@
     <header class="topbar">
       <div class="topbar-left">
         <div class="brand-lockup">
-          <span class="brand-badge" id="brand-icon"></span>
+          <img class="brand-badge" src="./axisink.png" alt="" />
           <span class="brand-name">笔绘工坊</span>
-          <span class="brand-tag">Rust Studio</span>
+          <span class="brand-tag">AxisInk</span>
         </div>
 
         <nav class="menubar" aria-label="主菜单">
@@ -67,6 +67,7 @@
           <div class="menu-wrap" data-menu="settings">
             <button class="menu-trigger" type="button">设置</button>
             <div class="menu-dropdown">
+              <button class="menu-item" id="menu-lab" type="button"><span>运动性能实验室</span><span></span></button>
               <button class="menu-item" id="menu-open-axes" type="button">
                 <span>坐标系与原点方向</span><span></span>
               </button>

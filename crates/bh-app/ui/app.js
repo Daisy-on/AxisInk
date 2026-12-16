@@ -34,6 +34,7 @@ import {
   runBatchExportForSheet,
 } from "./modals.js";
 
+import { labUi } from "./lab.js";
 const invoke = (cmd, args = {}) => window.__TAURI__.core.invoke(cmd, args);
 
 // 未捕获的前端异常写进错误日志 logs\error-yyyy-MM-dd.log（发布版没有开发者工具可看）
@@ -178,10 +179,13 @@ function setDocTitle(name) {
   const clean = String(name || "未命名画布").trim() || "未命名画布";
   const el = document.getElementById("doc-title");
   if (el) el.textContent = clean;
-  try {
-    const winTitle = clean === "未命名画布" ? "笔绘工坊" : `${clean} - 笔绘工坊`;
-    window.__TAURI__?.window?.getCurrentWindow?.()?.setTitle?.(winTitle)?.catch?.(() => {});
-  } catch {}
+}
+
+function setModeHeading(mode) {
+  document.getElementById("side-mode-title").textContent = mode.title;
+  document.getElementById("side-mode-desc").textContent = mode.desc;
+  document.title = mode.short;
+  window.__TAURI__.window.getCurrentWindow().setTitle(mode.short).catch(reportFrontendError);
 }
 
 function updateStatusHints(mode) {
@@ -904,8 +908,7 @@ function buildModeRail() {
       await flushPendingRender();
       state.activeMode = m.id;
       state.activePage = 0;
-      document.getElementById("side-mode-title").textContent = m.title;
-      document.getElementById("side-mode-desc").textContent = m.desc;
+      setModeHeading(m);
       itemsWrap.querySelectorAll(".rail-btn").forEach((b) => b.classList.toggle("active", Number(b.dataset.mode) === m.id));
       syncRailActivePill();
       renderSidePanel(true);
@@ -915,10 +918,7 @@ function buildModeRail() {
   });
 
   const activeObj = MODES.find((x) => x.id === state.activeMode);
-  if (activeObj) {
-    document.getElementById("side-mode-title").textContent = activeObj.title;
-    document.getElementById("side-mode-desc").textContent = activeObj.desc;
-  }
+  if (activeObj) setModeHeading(activeObj);
   requestAnimationFrame(syncRailActivePill);
 }
 
@@ -2297,7 +2297,9 @@ function getSavedTheme() {
 
 function applyTheme(dark, accent, whitePaper) {
   const root = document.documentElement;
-  root.setAttribute("data-theme", dark ? "dark" : "light");
+  const theme = dark ? "dark" : "light";
+  root.setAttribute("data-theme", theme);
+  window.__TAURI__.window.getCurrentWindow().setTheme(theme).catch(reportFrontendError);
   root.setAttribute("data-white-paper", whitePaper ? "true" : "false");
   root.style.setProperty("--accent", accent);
   root.style.setProperty("--accent-hover", accent);
@@ -2558,7 +2560,9 @@ function applyTelemetry(tel) {
   });
   updateMotionPanel(tel.motionBounds);
 
-  document.getElementById("dev-status-line").textContent = `状态：${tel.statusText}`;
+  const statusLine = document.getElementById("dev-status-line");
+  statusLine.classList.toggle("needs-attention", /^(Alarm|Hold|硬件警报|报警)/.test(tel.statusText));
+  statusLine.textContent = `状态：${tel.statusText}`;
   // 连上后在状态栏右侧显示固件版本
   const fwText = tel.portOpen && tel.firmwareVersion ? `固件版本：${tel.firmwareVersion}` : "";
   const fwEl = document.getElementById("status-fw");
@@ -2924,7 +2928,6 @@ function showContextMenu(clientX, clientY, sel, extraCtx = {}) {
 }
 
 function injectStaticIcons() {
-  document.getElementById("brand-icon").innerHTML = icon("brandPen", 16);
   document.getElementById("btn-hide-tray").innerHTML = icon("tray", 15);
   document.getElementById("btn-toggle-left").innerHTML = icon("panelLeft", 15);
   document.getElementById("btn-toggle-right").innerHTML = icon("panelRight", 15);
@@ -3672,6 +3675,7 @@ async function bootstrap() {
     await refreshActiveMode();
     toast("配置已生效");
   };
+  document.getElementById("menu-lab").onclick = () => labUi(openModal, state, invoke);
   document.getElementById("menu-open-axes").onclick = () => openSettingsModal(modalCtx(), "axes", onProfileSaved);
   document.getElementById("menu-open-fontset").onclick = () => openSettingsModal(modalCtx(), "fontset", onProfileSaved);
   document.getElementById("menu-open-firmware").onclick = () => openSettingsModal(modalCtx(), "firmware", onProfileSaved);

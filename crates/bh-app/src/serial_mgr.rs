@@ -356,6 +356,7 @@ pub struct TelemetrySnapshot {
 }
 
 pub struct SerialManager {
+    pub(crate) lab: bounds::lab::Lab,
     pub bounds: bounds::Bounds,
     pub machine: Machine,
     pub port_name: String,
@@ -367,6 +368,8 @@ pub struct SerialManager {
     stream_protected: bool,
     pub auto_set_zero: bool,
     pub auto_sleep: bool,
+    compact_grbl: bool,
+    note_lift_mm: f32,
     pending_kat_gcode: Option<String>,
     pause_after_paper_ready: bool,
     last_status_poll_ms: i64,
@@ -526,6 +529,7 @@ pub(crate) mod bounds;
 impl SerialManager {
     pub fn new(profile: &MachineProfileConfig) -> Self {
         SerialManager {
+            lab: Default::default(),
             bounds: bounds::Bounds::load(profile),
             machine: build_serial_machine(profile),
             port_name: String::new(),
@@ -537,6 +541,8 @@ impl SerialManager {
             stream_protected: false,
             auto_set_zero: profile.settings.auto_set_zero,
             auto_sleep: profile.controller.auto_sleep,
+            compact_grbl: profile.settings.compact_grbl,
+            note_lift_mm: profile.settings.note_lift_mm,
             pending_kat_gcode: None,
             pause_after_paper_ready: false,
             last_status_poll_ms: 0,
@@ -727,6 +733,8 @@ impl SerialManager {
         self.bounds.sync(profile);
         self.auto_set_zero = profile.settings.auto_set_zero;
         self.auto_sleep = profile.controller.auto_sleep;
+        self.compact_grbl = profile.settings.compact_grbl;
+        self.note_lift_mm = profile.settings.note_lift_mm;
         let next_baud = profile
             .controller
             .baud
@@ -790,6 +798,20 @@ impl SerialManager {
     }
 
     fn absorb_events(&mut self, events: Vec<Event>) {
+        if (self.lab.active() || self.machine.streamer.guarded_writing()) && events.iter().any(|e| matches!(e, Event::Error(_))
+            || matches!(e, Event::Log(s) if s.starts_with("<<< error") || s.starts_with("<<< ALARM:") || s.starts_with("<<< Grbl"))) {
+            for event in &events {
+                if let Event::Log(line) = event { self.push_log(line.clone()); }
+            }
+            let message = match self.emergency_stop() {
+                Ok(()) => "控制器报错或复位，任务已中止，请检查机器并重新定位".into(),
+                Err(e) => format!("控制器异常，急停失败 {e}"),
+            };
+            self.push_log(message.clone());
+            self.last_alert = Some(message.clone());
+            self.lab.message = message;
+            return;
+        }
         let mut trigger_sleep = false;
         let mut error_slots: usize = 0;
         let mut alarm_abort: Option<String> = None;
@@ -799,6 +821,7 @@ impl SerialManager {
         for ev in events {
             match ev {
                 Event::Log(s) => {
+                    self.lab.event(&s);
                     if let Some(rest) = s.strip_prefix("<<< ") {
                         // Marlin 的 `Error:` 多半是校验和 / 行号错，后面紧跟 `Resend: N` 由发送队列重发（标准
                         // 只处理 Resend，不中止）；K_AT 的 `Error:` 标准 只弹提示。
@@ -825,12 +848,20 @@ impl SerialManager {
                     self.abort_queue_state();
                 }
                 Event::Status(st) => {
-                    self.status_text = st;
+                    if self.lab.monitor.active {
+                        if let Some(raw) = &self.machine.controller.position_report { self.lab.monitor.status(raw); }
+                    }
+                    self.status_text = match self.machine.controller.status() {
+                        Some(raw) if self.machine.controller.dialect == SerialDialect::Grbl
+                            && (raw == "Alarm" || raw.starts_with("Hold")) => bounds::idle_hint(raw),
+                        _ => st,
+                    };
                 }
                 Event::PaperReady => {
                     paper_ready = true;
                 }
                 Event::Error(e) => {
+                    self.lab.cancel(&format!("控制器错误 {e}"));
                     self.status_text = format!("报警/错误：{e}");
                     self.push_log(format!("[错误] {e}"));
                     if self.machine.streamer.is_running() && self.machine.controller.dialect == SerialDialect::Grbl {
@@ -857,6 +888,7 @@ impl SerialManager {
                     }
                 }
                 Event::Stream { aux: false, event: StreamEvent::Complete } => {
+                    if self.lab.active() { continue; }
                     error_slots = 0;
                     let pay_cnt = self.machine.streamer.payload_line_count();
                     self.acked_line = if pay_cnt > 0 { pay_cnt } else { self.machine.streamer.lines().len() };
@@ -982,6 +1014,7 @@ impl SerialManager {
 
     /// 仅由用户在界面点击「连接」时显式调用。
     pub fn connect(&mut self, port_name: &str, baud: u32) -> Result<(), String> {
+        if self.lab.active() { return Err("请先停止运动实验".into()); }
         self.bounds.invalidate();
         if self.machine.port.is_open() {
             self.disconnect();
@@ -1003,6 +1036,7 @@ impl SerialManager {
     }
 
     pub fn emergency_stop(&mut self) -> Result<(), String> {
+        self.lab.cancel("实验已中止，不再返回起点");
         if self.machine.controller.dialect != SerialDialect::Grbl {
             return Err("此急停仅适用于 GRBL".into());
         }
@@ -1030,6 +1064,7 @@ impl SerialManager {
     }
 
     pub fn disconnect(&mut self) {
+        self.lab.cancel("实验已中止，不再返回起点");
         self.bounds.invalidate();
         self.abort_queue_state();
         if self.sd_uploading() {
@@ -1076,7 +1111,8 @@ impl SerialManager {
                 return;
             }
         }
-        if now - self.last_status_poll_ms >= 500 {
+        self.lab_tick();
+        if now - self.last_status_poll_ms >= 500 && !self.lab.active() {
             self.last_status_poll_ms = now;
             self.machine.status_tick();
             let evs = self.machine.take_events();
@@ -1138,7 +1174,11 @@ impl SerialManager {
         } else {
             self.pending_kat_gcode = None;
             self.status_text = "正在书写...".into();
-            self.machine.stream_text(&full_gcode, now);
+            if self.active_trace_ctx.note.is_some() && !self.active_trace_ctx.is_external {
+                self.machine.stream_note(&full_gcode, now, self.compact_grbl, self.note_lift_mm);
+            } else {
+                self.machine.stream_text(&full_gcode, now);
+            }
         }
     }
 
@@ -1148,6 +1188,7 @@ impl SerialManager {
     }
 
     pub fn start_stream_with_ctx(&mut self, gcode: &str, trace_ctx: StreamTraceContext, confirmed: bool) -> Result<(), String> {
+        if self.lab.active() { return Err("请先停止运动实验".into()); }
         if !self.machine.port.is_open() {
             return Err("请先连接写字机（或选择 MOCK 模拟演练端口点击连接）".into());
         }
@@ -1180,10 +1221,13 @@ impl SerialManager {
     /// （报警锁定、正在点动或回原点时直接发 G-code 会被拒或撞机）。还没收到状态报告时不拦。
     fn check_idle_before_start(&self) -> Result<(), String> {
         let c = &self.machine.controller;
+        if c.dialect == SerialDialect::Grbl && (self.machine.streamer.in_flight() > 0 || self.machine.streamer.queued() > 0) {
+            return Err("请等待上一任务的抬笔与停止指令确认".into());
+        }
         if c.dialect == SerialDialect::Grbl && c.app.update_status {
             if let Some(st) = c.status() {
                 if st != "Idle" {
-                    return Err("当前机器不在空闲状态！".into());
+                    return Err(bounds::idle_hint(st));
                 }
             }
         }
@@ -1294,6 +1338,7 @@ impl SerialManager {
     }
 
     pub fn queue_start(&mut self, confirmed: bool) -> Result<(), String> {
+        if self.lab.active() { return Err("请先停止运动实验".into()); }
         if !self.machine.port.is_open() {
             return Err("请先连接写字机（或选择 MOCK 模拟演练端口点击连接）".into());
         }
@@ -1341,6 +1386,7 @@ impl SerialManager {
     }
 
     pub fn toggle_pause(&mut self) {
+        if self.lab.active() { return; }
         if self.pending_kat_gcode.is_some() {
             self.pause_after_paper_ready = !self.pause_after_paper_ready;
             self.status_text = if self.pause_after_paper_ready {
@@ -1365,6 +1411,7 @@ impl SerialManager {
     }
 
     pub fn stop_stream(&mut self) {
+        self.lab.cancel("实验已中止，不再返回起点");
         if self.sd_uploading() {
             self.sd_cancel_upload();
             return;
@@ -1388,6 +1435,7 @@ impl SerialManager {
     // ---------------- 读写机器固件参数 ----------------
 
     fn params_ready(&self) -> Result<(), String> {
+        if self.lab.active() { return Err("请先停止运动实验".into()); }
         if !self.machine.port.is_open() {
             return Err("没有连接机器，无法获取参数！请先连接写字机（或选择 MOCK 模拟演练端口）".into());
         }
@@ -1501,6 +1549,7 @@ impl SerialManager {
 
     /// SD 卡操作的前提：Marlin、已连接、没在书写或上传。
     fn sd_ready(&self) -> Result<(), String> {
+        if self.lab.active() { return Err("请先停止运动实验".into()); }
         if self.machine.controller.dialect != SerialDialect::Marlin {
             return Err("SD 卡文件只支持 Marlin 固件的写字机".into());
         }
@@ -1646,7 +1695,7 @@ impl SerialManager {
 
     /// 是否正在书写（含 K_AT 等待换纸），与 [`Self::snapshot`] 的 `is_streaming` 口径一致。
     pub fn snapshot_is_streaming(&self) -> bool {
-        self.machine.streamer.is_running() || self.pending_kat_gcode.is_some()
+        self.lab.active() || self.machine.streamer.is_running() || self.pending_kat_gcode.is_some()
     }
 
     /// 正在书写、队列运行 / 等换纸、SD 卡保存或写固件参数时返回原因，这时不能换机器或导入设置。
@@ -1766,6 +1815,92 @@ mod tests {
         MachineProfileConfig::defaults(&d, m)
     }
 
+
+    #[test]
+    fn compressed_error_before_ok_aborts_without_refill() {
+        let mut profile = test_profile(MachineType::Grbl);
+        profile.grbl.kind = Some(GrblType::Stepper);
+        profile.grbl.z_on = 6.;
+        profile.grbl.z_off = 0.;
+        profile.settings.single_step = true;
+        let mut mgr = SerialManager::new(&profile);
+        let t = bh_serial::MockTransport::new();
+        assert!(mgr.machine.connect(Box::new(t.clone()), "MOCK", 115200, 0));
+        t.push_rx("Grbl 1.1h ['$' for help]\r\n");
+        mgr.machine.poll(0);
+        t.push_rx("ok\r\n");
+        mgr.machine.poll(0);
+        mgr.machine.stream_writing("G21\nG90\nG1 X1Y1F4000\n", 0, true, false);
+        assert!(mgr.machine.streamer.guarded_writing());
+        t.take_writes();
+        t.push_rx("error:20\r\nok\r\n");
+        mgr.tick();
+        assert!(!mgr.machine.streamer.is_running());
+        assert_eq!(mgr.machine.streamer.in_flight(), 0);
+        assert_eq!(t.written(), vec![0x18]);
+    }
+
+    #[test]
+    fn note_compression_is_wire_only() {
+        use bh_gcode::{generate, Dialect, GenSettings, Options, Path};
+        let mut profile = test_profile(MachineType::Grbl);
+        profile.grbl.kind = Some(GrblType::Stepper);
+        profile.grbl.z_on = 6.;
+        profile.grbl.z_off = 0.;
+        profile.grbl.z_speed = 15000;
+        profile.settings.compact_grbl = true;
+        profile.settings.note_lift_mm = 0.;
+        let mut mgr = SerialManager::new(&profile);
+        let t = bh_serial::MockTransport::new();
+        assert!(mgr.machine.connect(Box::new(t.clone()), "MOCK", 115200, 0));
+        t.push_rx("Grbl 1.1h ['$' for help]\r\n");
+        mgr.machine.poll(0);
+        t.push_rx("ok\r\n");
+        mgr.machine.poll(0);
+        t.take_writes();
+        let FirmwareSettings::Grbl(g) = mgr.machine.controller.firmware.clone() else { panic!() };
+        let mut path = Path::default();
+        for y in [3., 7.] {
+            path.move_to(1., y);
+            path.line_to(2., y);
+            path.line_to(3., y);
+            path.line_to(4., y+1.);
+        }
+        let src = generate(&[path], Options { near_dst: 0., sort: false }, &GenSettings {
+            feed_rate: 4000, jog_speed: 3000, tool_on_delay: 0.1, tool_off_delay: 0.1,
+            rotate: 0., offset_x: 0., offset_y: 0., start_gcode: String::new(), end_gcode: String::new(),
+        }, &Dialect::Grbl(g));
+        let full = mgr.build_framed_stream_gcode(&src, false).unwrap();
+        for (external,enabled,lift) in [(false,true,0.),(true,true,3.),(false,false,6.),(false,true,3.),(false,false,3.)] {
+            mgr.note_lift_mm = lift;
+            mgr.compact_grbl = enabled;
+            mgr.dispatch_framed_stream(full.clone(), StreamTraceContext {
+                note: Some(crate::porting_ext::NoteFrame::new(&profile, (210.,297.), 0.)),
+                is_external: external, ..Default::default()
+            });
+            for _ in full.lines() { mgr.machine.handle_line("ok", 1); }
+            let wire = t.take_written_string();
+            assert_eq!(mgr.active_stream_gcode, full);
+            assert_eq!(wire.lines().count(), full.lines().count());
+            let mut expected = full.clone();
+            if lift == 3. && !external {
+                let up = mgr.machine.controller.pen_command(true);
+                let at = expected.find("G1 X").unwrap();
+                let i = at + expected[at..].find(&up).unwrap();
+                expected.replace_range(i..i+up.len(), &up.replace("Z0.0F","Z3.0F"));
+                assert_ne!(expected, full);
+            }
+            if !enabled || external { assert_eq!(wire, expected); continue; }
+            let mut changed = 0;
+            for (a,b) in expected.lines().zip(wire.lines()) {
+                if a != b {
+                    assert!(a.starts_with("G1 X") && b.starts_with('X'));
+                    changed += 1;
+                }
+            }
+            assert_eq!(changed, 4, "{wire}");
+        }
+    }
     #[test]
     fn never_opens_port_until_explicit_mock_connect() {
         let profile = test_profile(MachineType::Grbl);
@@ -1795,11 +1930,11 @@ mod tests {
         let c = &mut mgr.machine.controller;
         c.handle_line(&mut mgr.machine.port, "<Alarm|MPos:0.000,0.000,0.000|FS:0,0>");
         let err = mgr.start_stream("G1 X10 Y10 F1000\n").unwrap_err();
-        assert_eq!(err, "当前机器不在空闲状态！");
+        assert_eq!(err, bounds::idle_hint("Alarm"));
         assert!(!mgr.snapshot().is_streaming);
         // 书写队列同样要过空闲检查
         mgr.queue_add_items(vec![("第1页".into(), None, "G1 X10 Y10 F1000\n".into(), 1)]);
-        assert_eq!(mgr.queue_start(true).unwrap_err(), "当前机器不在空闲状态！");
+        assert_eq!(mgr.queue_start(true).unwrap_err(), err);
         assert!(!mgr.snapshot().is_streaming);
         mgr.queue.clear();
 

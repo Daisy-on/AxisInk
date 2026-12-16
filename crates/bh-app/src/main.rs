@@ -628,6 +628,7 @@ fn save_profile_config(
     only_section: Option<String>,
 ) -> Result<MachineProfileConfig, String> {
     let mut inner = state.inner.lock().map_err(|_| "状态锁异常")?;
+    if state.serial.lock().map_err(|_| "串口锁异常")?.lab.active() { return Err("实验进行中".into()); }
     inner.profile = profile.clone();
     if let Some(m) = inner.machines.iter_mut().find(|m| m.name == profile.machine.name) {
         *m = profile.machine.clone();
@@ -4571,6 +4572,35 @@ fn set_motion_preferences(state: State<'_, SharedState>, prefs: serial_mgr::boun
 }
 
 #[tauri::command]
+async fn export_lab(state: State<'_, SharedState>) -> Result<bool, String> {
+    let text = state.serial.lock().map_err(|_| "串口锁异常")?.lab.export();
+    let Some(path) = rfd::FileDialog::new().set_file_name("AxisInk-lab.csv")
+        .add_filter("CSV", &["csv"]).save_file() else { return Ok(false) };
+    if !path.extension().is_some_and(|s| s.eq_ignore_ascii_case("csv")) {
+        return Err("请选择 .csv 文件".into());
+    }
+    std::fs::write(path, text).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+#[tauri::command]
+fn motion_lab(state:State<'_,SharedState>,op:String,request:Option<serial_mgr::bounds::lab::Request>)->Result<Value,String>{
+    let profile=if op=="start"{Some(state.inner.lock().map_err(|_|"状态锁异常")?.profile.clone())}else{None};
+    let mut ser=state.serial.lock().map_err(|_|"串口锁异常")?;
+    match op.as_str(){
+        "status"=>{},
+        "start"=>ser.lab_start(&profile.unwrap(),request.ok_or("缺少实验参数")?)?,
+        "stop" if ser.lab.active()=>ser.stop_stream(),
+        "stop"=>{},
+        "emergency"=>ser.emergency_stop()?,
+        "watch"=>ser.lab.watch(true),
+        "unwatch"=>ser.lab.watch(false),
+        _=>return Err("未知实验操作".into())
+    }
+    Ok(ser.lab_info())
+}
+
+#[tauri::command]
 fn motion_bounds(state: State<'_, SharedState>, op: String) -> Result<serde_json::Value, String> {
     state.serial.lock().map_err(|_| "串口锁异常")?.calibrate(&op)
 }
@@ -4599,6 +4629,7 @@ fn serial_action(state: State<'_, SharedState>, action: SerialActionCmd) -> Resu
             return Err("正在保存文件到 SD 卡，手动控制的指令会被写进文件，请等保存完成或先取消".into());
         }
     }
+    if ser.lab.active() { return Err("请先停止运动实验".into()); }
     if ser.machine.params_writing() && !matches!(action, SerialActionCmd::Reset) {
         return Err("正在写入固件参数，请稍候".into());
     }
@@ -4606,6 +4637,9 @@ fn serial_action(state: State<'_, SharedState>, action: SerialActionCmd) -> Resu
         if matches!(action, SerialActionCmd::Reset) {
             ser.stop_stream();
         } else if matches!(action, SerialActionCmd::Raw { .. }) && (ser.machine.streamer.is_paused() || ser.waiting_paper_change) {
+            if ser.machine.streamer.guarded_writing() {
+                return Err("笔记任务暂停中，请结束任务后再发送控制台指令，避免改变坐标和抬落笔状态".into());
+            }
             // 暂停或等待换纸时允许串口控制台发送 Raw 指令便于查询/排障
         } else {
             return Err("正在流式书写或队列换纸等待中，请先暂停或终止当前任务再执行手动控制".into());
@@ -5271,6 +5305,8 @@ fn main() {
             serial_disconnect,
             grbl_emergency_stop,
             motion_bounds,
+            export_lab,
+            motion_lab,
             set_motion_preferences,
             serial_action,
             serial_clear_console,

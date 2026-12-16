@@ -122,9 +122,7 @@ impl WordChar {
                 }
                 let jy = ctx.rng.jb.float_range(-fs.random_y, fs.random_y);
                 geom::translate(&mut p, dx, baseline_y + jy * self.line_height);
-                if fs.simple > 0.0 {
-                    geom::simplify(&mut p, fs.simple);
-                }
+                crate::smoothing::finish(&mut p, fs, ctx.dpi);
                 self.o = self.d;
                 self.local_path = Some(p);
             } else {

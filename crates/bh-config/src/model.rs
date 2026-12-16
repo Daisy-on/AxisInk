@@ -68,6 +68,10 @@ pub struct Settings {
     pub use_sys_dpi: bool,
     pub update_status: bool,
     pub single_step: bool,
+    #[serde(default)]
+    pub compact_grbl: bool,
+    #[serde(default = "default_note_lift")]
+    pub note_lift_mm: f32,
     pub auto_set_zero: bool,
     pub offset_x: f32,
     pub offset_y: f32,
@@ -79,6 +83,8 @@ pub struct Settings {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+
+fn default_note_lift() -> f32 { 3.0 }
 
 impl Settings {
     pub fn defaults(d: &DefaultConfig) -> Settings {
@@ -93,6 +99,8 @@ impl Settings {
             jog_speed: d.int("jog_speed", 2500),
             use_sys_dpi: true,
             update_status: false,
+            compact_grbl: false,
+            note_lift_mm: default_note_lift(),
             single_step: d.bool("single_step_command", false),
             auto_set_zero: d.bool("auto_set_zero", false),
             offset_x: d.float("offset_x", 0.0),
@@ -211,6 +219,11 @@ pub struct FontsSetData {
     pub chars: Option<String>,
     pub width_add: f32,
     pub simple: f32,
+    /// 0 使用原简化策略，1–100 启用自适应补点。
+    #[serde(default)]
+    pub smoothing: u8,
+    #[serde(default)]
+    pub smooth_turns: bool,
     pub tab_width_add: f32,
     pub base_line: f32,
     pub space_width_add: f32,
@@ -233,6 +246,8 @@ impl FontsSetData {
             chars: Some("，,.。".into()),
             width_add: 0.0,
             simple: 0.0,
+            smoothing: 0,
+            smooth_turns: false,
             tab_width_add: 0.0,
             base_line: 1.0,
             space_width_add: 0.0,

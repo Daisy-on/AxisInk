@@ -6,6 +6,8 @@ use super::{
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf, time::Duration};
 
+pub(crate) mod lab;
+
 type Pt = [f64; 2];
 type Rect = [Pt; 2];
 fn sub(a: Pt, b: Pt) -> Pt {
@@ -269,10 +271,26 @@ fn pair(s: &str) -> Option<Pt> {
     let p: Pt = [v.next()?.parse().ok()?, v.next()?.parse().ok()?];
     p.iter().all(|n| n.is_finite()).then_some(p)
 }
+pub(super) fn idle_hint(state: &str) -> String {
+    let hint = match state.split(':').next().unwrap_or("") {
+        "Alarm" => "控制器报警锁定。确认停稳、排除碰撞或限位问题后，按需点「解锁」，再重新定位。",
+        "Hold" if state == "Hold:1" => "正在减速暂停，请等机器停稳。",
+        "Hold" => "控制器已暂停，可能还有未执行的动作。放弃任务可点「软复位」，停稳后重新定位。",
+        "Run" => "仍在执行指令，请等状态变为「空闲」再试。",
+        "Jog" => "上次点动尚未结束，请等停稳再试，或点「终止点动」。",
+        "Home" => "正在机械归零，请等归零完成。",
+        "Door" => "安全门保护中，请先检查设备。",
+        "Sleep" => "设备休眠中，唤醒后请重新定位。",
+        _ => "暂时无法操作，请在指令监控台查看控制器状态。",
+    };
+    format!("{state} · {hint}")
+}
+
 fn report(s: &str) -> Result<(Pt, Option<Pt>), String> {
     let mut fields = s.strip_suffix('>').ok_or("状态报告不完整")?.split('|');
-    if fields.next() != Some("<Idle") {
-        return Err("机器未空闲，请等完全停稳再操作".into());
+    let state = fields.next().and_then(|s| s.strip_prefix('<')).ok_or("状态报告不完整")?;
+    if state != "Idle" {
+        return Err(idle_hint(state));
     }
     let mut pos = None;
     let mut offset = None;
@@ -424,6 +442,7 @@ impl SerialManager {
                     if raw.starts_with("<Alarm") {
                         self.bounds.invalidate()
                     }
+                    let (m, w) = report(&raw)?;
                     let FirmwareSettings::Grbl(fw) = &self.machine.controller.firmware else {
                         return Err("需要 GRBL".into());
                     };
@@ -431,7 +450,6 @@ impl SerialManager {
                     {
                         return Err("尚未确认毫米单位，请读回固件参数并确认 $13=0".into());
                     }
-                    let (m, w) = report(&raw)?;
                     if !need_offset || w.is_some() {
                         return Ok((m, w));
                     }
@@ -678,6 +696,15 @@ mod tests {
             assert!(check_lines(&l, [-100., 0.], &format!("{code}\n{bad}")).is_err())
         }
     }
+    #[test]
+    fn blocked_motion_names_state_and_next_step() {
+        for (state, hint) in [("Alarm", "解锁"), ("Hold:1", "减速"), ("Hold:0", "软复位"),
+                              ("Run", "空闲"), ("Jog", "终止点动"), ("Other", "监控台")] {
+            let msg = report(&format!("<{state}|MPos:1,2,0>")).unwrap_err();
+            assert!(msg.contains(state) && msg.contains(hint), "{msg}");
+        }
+    }
+
     #[test]
     fn bounds_report() {
         assert_eq!(

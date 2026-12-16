@@ -20,6 +20,7 @@ pub mod page;
 pub mod rng;
 pub mod shapes;
 pub mod sheet;
+pub mod smoothing;
 pub mod textbox;
 pub mod vector;
 pub mod word;

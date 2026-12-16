@@ -86,6 +86,12 @@ impl Machine {
     pub fn poll(&mut self, now: i64) -> Vec<Event> {
         for line in self.port.read_lines() {
             self.handle_line(&line, now);
+            // Let the app abort before any subsequent OK in this read can refill the window.
+            if self.streamer.guarded_writing()
+                && (line.starts_with("error") || line.starts_with("ALARM:") || line.starts_with("Grbl"))
+            {
+                break;
+            }
         }
         self.take_events()
     }
@@ -387,6 +393,22 @@ impl Machine {
     /// 装入一段 G-code 并开始发送（`h.a(String)` + `h.e()`）。
     pub fn stream_text(&mut self, text: &str, now: i64) {
         self.streamer.load_text(&self.controller, text);
+        self.start_loaded(now);
+    }
+
+    /// Internal absolute writing paths only. Keep external jobs on stream_text.
+    pub fn stream_writing(&mut self, text: &str, now: i64, compact: bool, dry: bool) {
+        self.streamer.load_writing(&self.controller, text, compact, dry);
+        self.start_loaded(now);
+    }
+
+    pub fn stream_note(&mut self, text: &str, now: i64, compact: bool, lift_mm: f32) {
+        self.streamer.load_writing(&self.controller, text, compact, false);
+        self.streamer.set_note_lift(&self.controller, lift_mm);
+        self.start_loaded(now);
+    }
+
+    fn start_loaded(&mut self, now: i64) {
         self.streamer
             .start(&mut self.controller, &mut self.port, now);
         self.collect();

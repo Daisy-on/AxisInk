@@ -12,6 +12,8 @@
 //!
 //! 时间戳由调用方以单调毫秒传入，便于确定性回放测试。
 
+mod writing;
+use writing::Writing;
 use std::collections::VecDeque;
 
 use crate::commands::{kat, marlin, window_cost};
@@ -29,6 +31,7 @@ const LINE_OVERHEAD: f64 = 0.004;
 /// 的一个实例。
 #[derive(Debug, Clone)]
 pub struct Streamer {
+    writing: Option<Writing>,
     /// 发出的事件标成临时队列。
     aux: bool,
     /// `c`：待发队列。
@@ -89,6 +92,7 @@ impl Streamer {
     /// 创建发送队列：主队列启用窗口流控与超时计时，固件参数写入按方言选择逐行或窗口模式。
     pub fn new(windowed: bool, timer: bool) -> Self {
         Self {
+            writing: None,
             aux: false,
             queue: VecDeque::new(),
             running: false,
@@ -161,6 +165,7 @@ impl Streamer {
 
     /// `c()`：清空一切。
     pub fn clear(&mut self) {
+        self.writing = None;
         self.queue.clear();
         self.lines.clear();
         self.in_flight.clear();
@@ -197,6 +202,28 @@ impl Streamer {
                 n += 1;
             }
         }
+    }
+
+    pub(crate) fn load_writing(&mut self, ctrl: &Controller, text: &str, compact: bool, dry: bool) {
+        self.load_text(ctrl, text);
+        self.writing = Writing::new(ctrl, compact, dry);
+    }
+
+    pub(crate) fn set_note_lift(&mut self, ctrl: &Controller, lift: f32) {
+        if let Some(w) = &mut self.writing {
+            w.set_lift(ctrl, &mut self.lines, lift);
+        }
+    }
+
+    fn pen_line(&self, ctrl: &Controller, up: bool) -> GcodeLine {
+        match &self.writing {
+            Some(w) => GcodeLine::command(w.pen(up)),
+            None => GcodeLine::command(&ctrl.pen_command(up)),
+        }
+    }
+
+    pub fn guarded_writing(&self) -> bool {
+        self.running && self.writing.as_ref().is_some_and(Writing::guarded)
     }
 
     /// `a(String, String)`：Marlin 写 SD 卡：`M110 N0`、`M28 {name}.gco`、带校验和的各行、`M29`。
@@ -442,6 +469,10 @@ impl Streamer {
         if self.running {
             return;
         }
+        if let Some(w) = &mut self.writing {
+            w.barrier();
+            w.raised = true;
+        }
         self.running = true;
         self.paused = false;
         self.pause_pen_queued = false;
@@ -474,6 +505,9 @@ impl Streamer {
         if !self.running {
             return;
         }
+        if let Some(w) = &mut self.writing {
+            w.barrier();
+        }
         self.paused = !self.paused;
         if !self.paused {
             if let Some(t0) = self.paused_at.take() {
@@ -490,13 +524,13 @@ impl Streamer {
             self.queue.extend(self.paused_queue.drain(..));
             if !pen_was_not_sent {
                 self.queue
-                    .push_front(GcodeLine::command(&ctrl.pen_command(self.saved_pen_up)));
+                    .push_front(self.pen_line(ctrl, self.saved_pen_up));
             }
         } else {
             self.paused_at = Some(now);
             self.paused_queue.extend(self.queue.drain(..));
-            self.saved_pen_up = ctrl.pen_is_up();
-            self.queue.push_front(GcodeLine::command(&ctrl.pen_command(true)));
+            self.saved_pen_up = self.writing.as_ref().map_or_else(|| ctrl.pen_is_up(), |w| w.raised);
+            self.queue.push_front(self.pen_line(ctrl, true));
             self.pause_pen_queued = true;
         }
         if self.in_flight.is_empty() {
@@ -531,7 +565,7 @@ impl Streamer {
             self.queue.push_front(GcodeLine::command(&kat::eject_y()));
             self.queue.push_front(GcodeLine::command(&kat::eject_x()));
         }
-        self.queue.push_front(GcodeLine::command(&ctrl.pen_command(true)));
+        self.queue.push_front(self.pen_line(ctrl, true));
         if self.in_flight.is_empty() {
             self.send_more(ctrl, port, now);
         }
@@ -564,7 +598,8 @@ impl Streamer {
         }
         let mut sent = false;
         while let Some(front) = self.queue.front() {
-            let cost = window_cost(&front.text);
+            let wire = self.writing.as_ref().and_then(|w| w.encode(&front.text));
+            let cost = window_cost(wire.as_deref().unwrap_or(&front.text));
             let window = ctrl.window();
             let est = ctrl.estimate_ms(&front.text);
             if est > 0 {
@@ -572,30 +607,28 @@ impl Streamer {
             } else if est == 0 && self.remaining_ms == 0 && self.has_timer {
                 self.remaining_ms = 50;
             }
-            if window == -1 || !self.windowed || ctrl.app.single_step {
-                let item = self.queue.pop_front().expect("队头存在");
-                if self.paused && self.pause_pen_queued {
-                    self.pause_pen_queued = false;
-                }
-                ctrl.send(port, &item.text, false);
-                self.in_flight.push_back(item);
-                self.in_flight_bytes += cost;
-                self.sent_count += 1;
-                sent = true;
+            let single = window == -1 || !self.windowed || ctrl.app.single_step;
+            if !single && !self.in_flight.is_empty() && cost + self.in_flight_bytes >= window {
                 break;
             }
-            if !self.in_flight.is_empty() && cost + self.in_flight_bytes >= window {
-                break;
-            }
-            let item = self.queue.pop_front().expect("队头存在");
+            let mut item = self.queue.pop_front().expect("队头存在");
             if self.paused && self.pause_pen_queued {
                 self.pause_pen_queued = false;
+            }
+            if let Some(w) = &mut self.writing {
+                w.sent(&item.text);
+            }
+            if let Some(text) = wire {
+                item.text = text;
             }
             ctrl.send(port, &item.text, false);
             self.in_flight.push_back(item);
             self.in_flight_bytes += cost;
             self.sent_count += 1;
             sent = true;
+            if single {
+                break;
+            }
         }
         if sent {
             self.last_send_ms = now;
@@ -643,7 +676,7 @@ impl Streamer {
                 self.paused_queue.clear();
                 self.paused_queue.extend(self.lines[idx..].iter().cloned());
                 if self.pause_pen_queued && self.queue.is_empty() {
-                    self.queue.push_front(GcodeLine::command(&ctrl.pen_command(true)));
+                    self.queue.push_front(self.pen_line(ctrl, true));
                 }
             } else {
                 self.queue.clear();

@@ -180,9 +180,7 @@ html, body {
   justify-content: center;
   width: 28px;
   height: 28px;
-  border-radius: 8px;
-  background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 72%, #000));
-  color: #fff;
+  border-radius: 50%;
   box-shadow: 0 3px 10px color-mix(in srgb, var(--accent) 32%, transparent);
   transition: transform 0.28s var(--ease-pop);
 }
@@ -1325,6 +1323,11 @@ input[type="checkbox"] {
 }
 
 /* ================= 右侧设备控制专属组件 ================= */
+.status-note.needs-attention {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 9%, var(--panel-subtle));
+}
+
 .status-note {
   font-size: 11px;
   color: var(--muted);

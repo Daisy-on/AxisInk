@@ -370,6 +370,6 @@ fn place_grid_char(
     } else {
         geom::translate(&mut p, cx - q.width() / 2.0_f32, cy + q.b + cell_h / 4.0_f32);
     }
-    geom::simplify(&mut p, ctx.fs.simple);
+    crate::smoothing::finish(&mut p, ctx.fs, ctx.dpi);
     Some(p)
 }
