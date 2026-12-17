@@ -3858,6 +3858,11 @@ export function openSettingsModal(ctx, initialSection, onUpdated) {
           p.grbl.laserS = intOr(pane.querySelector("#fw-lasers").value, 1000);
           p.grbl.penUpPos = intOr(pane.querySelector("#fw-pup").value, 50);
           p.grbl.penDownPos = intOr(pane.querySelector("#fw-pdn").value, 0);
+          p.settings.xFeedEnabled = pane.querySelector("#fw-x-enable").checked;
+          const reduction = pane.querySelector("#fw-x-pct");
+          if (reduction.validity.valid && Number.isFinite(reduction.valueAsNumber)) {
+            p.settings.xFeedReduction = reduction.valueAsNumber;
+          }
           p.settings.noteLiftMm = pane.querySelector("#fw-note-lift").valueAsNumber;
           p.grbl.zOn = numOr(pane.querySelector("#fw-zon").value, 2);
           p.grbl.zOff = numOr(pane.querySelector("#fw-zoff").value, 0);
@@ -4169,6 +4174,11 @@ export function openSettingsModal(ctx, initialSection, onUpdated) {
                 <div class="field" data-gvis="Servo,Servo_bachin"><label>舵机落笔位置</label><input id="fw-pdn" type="number" value="${intOr(p.grbl.penDownPos, 0)}" /></div>
                 <div class="field" data-gvis="Stepper"><label>步进落笔 Z (zOn)</label><input id="fw-zon" type="number" step="0.5" value="${numOr(p.grbl.zOn, 2)}" /></div>
                 <div class="field" data-gvis="Stepper"><label>步进抬笔 Z (zOff)</label><input id="fw-zoff" type="number" step="0.5" value="${numOr(p.grbl.zOff, 0)}" /></div>
+                <div class="field" data-gvis="Stepper">
+                  <label><input type="checkbox" id="fw-x-enable" ${p.settings.xFeedEnabled ? "checked" : ""}/> 纸面 X 轴书写降速 (%)</label>
+                  <input id="fw-x-pct" aria-label="X 轴降速百分比" type="number" min="1" max="90" step="1" required value="${intOr(p.settings.xFeedReduction, 30)}" />
+                  <small id="fw-x-preview"></small>
+                </div>
                 <div class="field" data-gvis="Stepper"><label for="fw-note-lift">笔记 · 书写间抬笔行程 (mm)</label>
                   <input id="fw-note-lift" type="number" min="0" step="0.1" required value="${numOr(p.settings.noteLiftMm, 3)}" />
                   <small>从落笔位置向上抬。0 或达到全程时完全抬笔。纸面起伏时建议填 0。暂停、停止和结束均完全抬笔。</small>
@@ -4245,6 +4255,20 @@ export function openSettingsModal(ctx, initialSection, onUpdated) {
           pane.querySelector("#fw-m-type").onchange = syncMarlinVis;
           syncMarlinVis();
         } else if (mKind === "Grbl") {
+          const toggle = pane.querySelector("#fw-x-enable");
+          const pct = pane.querySelector("#fw-x-pct");
+          const feed = pane.querySelector("#fw-feed");
+          const previewFeed = () => {
+            pct.disabled = !toggle.checked;
+            const base = Math.max(60, intOr(feed.value, 1500));
+            const x = Math.max(60, Math.round(base * (100 - pct.valueAsNumber) / 100));
+            pane.querySelector("#fw-x-preview").textContent = !toggle.checked
+              ? "关闭时横向、纵向均使用书写进给速度。"
+              : pct.validity.valid ? `横向 ${x}，纵向 ${base} mm/min。斜向按方向调整，空移不变。` : "请输入 1～90 的整数。";
+          };
+          toggle.onchange = pct.oninput = previewFeed;
+          feed.addEventListener("input", previewFeed);
+          previewFeed();
           const syncGrblVis = () => {
             const gt = pane.querySelector("#fw-grbl-type").value;
             pane.querySelectorAll("[data-gvis]").forEach((el) => {
@@ -4309,6 +4333,11 @@ export function openSettingsModal(ctx, initialSection, onUpdated) {
       if (bad) {
         bad.focus();
         return "有数字框为空或格式无效";
+      }
+      const pct = pane.querySelector("#fw-x-pct");
+      if (pct && pct.offsetParent !== null && !pct.validity.valid) {
+        pct.focus();
+        return "X 轴降速百分比请填 1～90 的整数";
       }
       const lift = pane.querySelector("#fw-note-lift");
       if (lift && lift.offsetParent !== null && !lift.validity.valid) {

@@ -95,6 +95,9 @@ impl GrblPenType {
 pub struct GrblSettings {
     /// `type`：`grbl_type`（兜底 Servo），properties 里是 Stepper。
     pub pen_type: GrblPenType,
+    /// 纸面横向书写降速百分比，0 关闭。轴互换时按机器 Y 分量计算。
+    pub x_feed_reduction: i32,
+    pub swap_xy: bool,
     /// `ecoServo`：`$6` 读到 0 时为真。
     pub eco_servo: bool,
     /// `zOn`：`zOn`（兜底 2.0），properties 里是 5。
@@ -117,6 +120,8 @@ impl Default for GrblSettings {
     fn default() -> Self {
         Self {
             pen_type: GrblPenType::Stepper,
+            x_feed_reduction: 0,
+            swap_xy: false,
             eco_servo: false,
             z_on: 5.0,
             z_off: 0.0,

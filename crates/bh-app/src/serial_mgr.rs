@@ -390,6 +390,7 @@ pub struct SerialManager {
     pub active_stream_gcode: String,
     pub active_trace_ctx: StreamTraceContext,
     pub completed_notice: bool,
+    completed_ms: i64,
     /// 多页/多文件书写队列（兼容 K_AT 自动换纸连写与普通机型页间换纸暂停）。
     pub queue: Vec<QueueItem>,
     next_queue_id: u64,
@@ -502,7 +503,7 @@ fn build_serial_parts(profile: &MachineProfileConfig) -> (SerialDialect, AppSett
             z_speed: profile.grbl.z_speed,
             pen_up_pos: profile.grbl.pen_up_pos,
             pen_down_pos: profile.grbl.pen_down_pos,
-            kv: Default::default(),
+            ..Default::default()
         }),
         SerialDialect::Marlin => FirmwareSettings::Marlin(map_marlin(&profile.marlin)),
         SerialDialect::KAt => FirmwareSettings::Marlin(map_marlin(&profile.kat)),
@@ -558,6 +559,7 @@ impl SerialManager {
             active_stream_gcode: String::new(),
             active_trace_ctx: StreamTraceContext::default(),
             completed_notice: false,
+            completed_ms: 0,
             queue: Vec::new(),
             next_queue_id: 1,
             queue_running: false,
@@ -890,6 +892,8 @@ impl SerialManager {
                 Event::Stream { aux: false, event: StreamEvent::Complete } => {
                     if self.lab.active() { continue; }
                     error_slots = 0;
+                    let duration = self.machine.streamer.completed_ms();
+                    self.completed_ms = if self.queue_running { self.completed_ms + duration } else { duration };
                     let pay_cnt = self.machine.streamer.payload_line_count();
                     self.acked_line = if pay_cnt > 0 { pay_cnt } else { self.machine.streamer.lines().len() };
                     self.stream_started_ms = None;
@@ -1363,6 +1367,7 @@ impl SerialManager {
                 it.status = QueueStatus::Wait;
             }
         }
+        self.completed_ms = 0;
         self.queue_running = true;
         self.waiting_paper_change = false;
         if let Err(e) = self.launch_next_queue_item(confirmed) { self.queue_running = false; return Err(e); }
@@ -1730,7 +1735,9 @@ impl SerialManager {
         } else {
             0.0
         };
-        let elapsed_sec = if self.machine.streamer.is_running() {
+        let elapsed_sec = if self.completed_notice {
+            self.completed_ms / 1000
+        } else if self.machine.streamer.is_running() {
             self.machine.streamer.elapsed_ms(now) / 1000
         } else if running {
             self.stream_started_ms.map_or(0, |st| ((now - st).max(0)) / 1000)

@@ -237,6 +237,10 @@ pub(crate) fn build_gcode_params(profile: &MachineProfileConfig) -> (GenSettings
                 GrblType::ServoBachin => GrblPenType::ServoBachin,
             },
             eco_servo: profile.grbl.eco_servo,
+            swap_xy: profile.axes.revxy,
+            x_feed_reduction: if profile.settings.x_feed_enabled {
+                profile.settings.x_feed_reduction.clamp(0, 90)
+            } else { 0 },
             z_on: profile.grbl.z_on,
             z_off: profile.grbl.z_off,
             laser_s: profile.grbl.laser_s,
@@ -4585,15 +4589,16 @@ async fn export_lab(state: State<'_, SharedState>) -> Result<bool, String> {
 
 #[tauri::command]
 fn motion_lab(state:State<'_,SharedState>,op:String,request:Option<serial_mgr::bounds::lab::Request>)->Result<Value,String>{
-    let profile=if op=="start"{Some(state.inner.lock().map_err(|_|"状态锁异常")?.profile.clone())}else{None};
+    let profile=if matches!(op.as_str(),"preview"|"start"|"watch"){Some(state.inner.lock().map_err(|_|"状态锁异常")?.profile.clone())}else{None};
     let mut ser=state.serial.lock().map_err(|_|"串口锁异常")?;
     match op.as_str(){
+        "preview"=>return serial_mgr::bounds::lab::preview(request.ok_or("缺少实验参数")?,&profile.unwrap().axes),
         "status"=>{},
         "start"=>ser.lab_start(&profile.unwrap(),request.ok_or("缺少实验参数")?)?,
         "stop" if ser.lab.active()=>ser.stop_stream(),
         "stop"=>{},
         "emergency"=>ser.emergency_stop()?,
-        "watch"=>ser.lab.watch(true),
+        "watch"=>ser.lab_watch(&profile.unwrap())?,
         "unwatch"=>ser.lab.watch(false),
         _=>return Err("未知实验操作".into())
     }
@@ -5615,6 +5620,32 @@ G0G90 Z0.0F2000
         let ebb = "SP,1,100\nXM,50,800,400\nSP,0,100\nXM,50,1600,0\nSP,1,100\n";
         let ebb_polys = paths_to_polylines(&parse_external_gcode_str(ebb));
         assert_eq!(ebb_polys, vec![vec![[10.0, 5.0], [30.0, 5.0]]]);
+    }
+
+    #[test]
+    fn paper_x_feed_respects_swap_and_preserves_nonwriting_lines() {
+        let m = MachineData { name: Some("test".into()), kind: Some(MachineType::Grbl),
+            is_default: true, extra: Map::new() };
+        let mut prof = MachineProfileConfig::defaults(&DefaultConfig::default(), m);
+        prof.grbl.kind = Some(GrblType::Stepper);
+        prof.settings.feed_rate = 4000;
+        prof.settings.rotate = 0.;
+        let mut path = GcodePath::new();
+        path.move_to(20., 30.);
+        path.line_to(19., 30.);
+        path.line_to(19., 32.);
+        path.line_to(20., 33.);
+        let code = |p: &MachineProfileConfig| {
+            let (gs, d) = build_gcode_params(p);
+            generate(std::slice::from_ref(&path), GcodeOpts { near_dst: 0., sort: false }, &gs, &d)
+        };
+        let original = code(&prof);
+        assert_eq!(original.matches("G1 X19.000Y30.000F4000").count(), 1);
+        prof.settings.x_feed_enabled = true;
+        prof.axes.revxy = true;
+        assert_eq!(code(&prof), original.replace("Y32.000F4000", "Y32.000F2800").replace("Y33.000F4000", "Y33.000F3400"));
+        prof.axes.revxy = false;
+        assert_eq!(code(&prof), original.replace("X19.000Y30.000F4000", "X19.000Y30.000F2800").replace("Y33.000F4000", "Y33.000F3400"));
     }
 
     #[test]

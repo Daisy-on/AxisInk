@@ -2462,10 +2462,10 @@ function openShutdownCountdownModal() {
   });
 }
 
-function openWriteCompleteModal() {
+function openWriteCompleteModal(elapsedSec) {
   openModal("书写完成", (body, foot, close) => {
     body.innerHTML = `
-      <div style="line-height:1.75;font-size:13.5px;margin-bottom:8px;">当前书写任务已顺利完成！</div>
+      <div style="line-height:1.75;font-size:13.5px;margin-bottom:8px;">当前书写任务已顺利完成！<br>实际用时 <strong>${fmtSec(elapsedSec)}</strong></div>
       <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);cursor:pointer;">
         <input type="checkbox" id="wc-no-more" /> 以后不用弹出此提示（可在「设置 → 软件显示」重新开启）
       </label>
@@ -2650,7 +2650,7 @@ function applyTelemetry(tel) {
     if (state.autoShutdownAfterWrite) {
       openShutdownCountdownModal();
     } else if (state.profile?.settings?.alertFileComplete !== false) {
-      openWriteCompleteModal();
+      openWriteCompleteModal(tel.elapsedSec);
     }
   }
 

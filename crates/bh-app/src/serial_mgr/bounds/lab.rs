@@ -6,12 +6,26 @@ use bh_layout::{geom, FontLib};
 use serde_json::{json, Value};
 use std::{collections::VecDeque, fmt::Write, time::Instant};
 
+mod trials;
+pub(crate) use trials::preview;
+impl Request {
+    fn selected(&self, i: usize) -> bool {
+        self.group.is_none_or(|g| g == i)
+    }
+}
 #[derive(Deserialize, serde::Serialize)]
 pub(crate) struct Request {
     #[serde(default)]
     compact: bool,
     #[serde(default)]
     smooth_turns: bool,
+    #[serde(default)]
+    confirmed_unmarked_paper: bool,
+    group: Option<usize>,
+    #[serde(default)]
+    step: f64,
+    #[serde(default)]
+    cycles: u32,
     mode: String,
     axis: String,
     distance: u32,
@@ -160,7 +174,9 @@ impl Lab {
             text.push_str(&line[1..line.len() - 1]);
             text.push_str("\r\n");
         }
-        if let Some(metadata) = &self.metadata {
+        if let Some(mut metadata) = self.metadata.clone() {
+            metadata["status"] = json!(self.message);
+            metadata["completedGroups"] = json!(self.rows.len());
             text.push_str("\r\n实验参数 JSON\r\n\"");
             text.push_str(&metadata.to_string().replace('"', "\"\""));
             text.push_str("\"\r\n");
@@ -205,7 +221,30 @@ impl Lab {
 fn close(a: Pt, b: Pt) -> bool {
     (a[0] - b[0]).abs() < 0.06 && (a[1] - b[1]).abs() < 0.06
 }
+// Lab geometry is Y-down. The controller adapter takes Y-up, as in NoteFrame.
+fn paper_delta(axes: &AxesData, x: f32, y: f32) -> (f32, f32) {
+    axes.to_machine_delta(x, -y)
+}
+fn apply_paper(limits: &mut Limits, axes: &AxesData, r: &Request) -> Result<(), String> {
+    if !limits.prefs.paper_check || !r.ink {
+        limits.paper = None;
+        return Ok(());
+    }
+    let Some(top) = limits.top_left() else {
+        if r.confirmed_unmarked_paper {
+            return Ok(());
+        }
+        return Err("纸张未标定，请确认纸张覆盖本次轨迹后再启动".into());
+    };
+    if r.paper.iter().any(|v| !(1.0..=2000.).contains(v)) {
+        return Err("信纸尺寸异常".into());
+    }
+    let (x, y) = paper_delta(axes, r.paper[0], r.paper[1]);
+    limits.paper = Some([top, add(top, [x as f64, y as f64])]);
+    Ok(())
+}
 struct Frame<'a> {
+    trace: Option<std::cell::RefCell<Vec<(f64, f64, bool)>>>,
     axes: &'a AxesData,
     limits: Limits,
     anchor: Pt,
@@ -216,7 +255,13 @@ struct Frame<'a> {
 }
 impl Frame<'_> {
     fn xy(&self, x: f64, y: f64, ink: bool) -> Result<(Pt, Pt), String> {
-        let (a, b) = self.axes.to_machine_delta(x as f32, y as f32);
+        self.target(x, y, ink, false)
+    }
+    fn target(&self, x: f64, y: f64, ink: bool, draw: bool) -> Result<(Pt, Pt), String> {
+        if let Some(trace) = &self.trace {
+            trace.borrow_mut().push((x, y, draw));
+        }
+        let (a, b) = paper_delta(self.axes, x as f32, y as f32);
         let work =
             add(sub(self.m, self.w), [a as f64, b as f64]).map(|x| (x * 1000.).round() / 1000.);
         let pos = add(work, self.w);
@@ -238,12 +283,16 @@ impl Frame<'_> {
     fn line(&self, r: &Request, n: u32, style: usize, label: String) -> Result<Leg, String> {
         let mut code = String::new();
         let mut end = self.m;
+        if r.ink {
+            self.xy(0., 0., true)?;
+            writeln!(code, "{}", self.down).unwrap();
+        }
         for i in 1..=n {
             let v = r.distance as f64 * i as f64 / n as f64;
             let ([x, y], p) = if r.axis == "X" {
-                self.xy(v, 0., false)?
+                self.target(v, 0., r.ink, true)?
             } else {
-                self.xy(0., v, false)?
+                self.target(0., v, r.ink, true)?
             };
             end = p;
             let style = if i == 1 { 0 } else { style };
@@ -261,6 +310,9 @@ impl Frame<'_> {
             }
             .unwrap();
         }
+        if r.ink {
+            writeln!(code, "{}", self.up).unwrap();
+        }
         Ok(Leg {
             label,
             code,
@@ -270,7 +322,8 @@ impl Frame<'_> {
     }
     fn plan(&self, r: &Request) -> Result<VecDeque<Leg>, String> {
         if !(1..=5).contains(&r.repeats)
-            || !(5..=150).contains(&r.distance)
+            || !(2..=150).contains(&r.distance)
+            || (r.distance < 5 && r.mode != "shape")
             || !(300..=10000).contains(&r.feed)
             || !matches!(r.axis.as_str(), "X" | "Y")
         {
@@ -285,8 +338,9 @@ impl Frame<'_> {
         });
         let mut row = 0;
         let mut budget = 0;
+        let mut offset = 0.;
         let mut glyphs = Vec::new();
-        if r.mode == "font" {
+        if matches!(r.mode.as_str(), "font" | "rotate") {
             if !(3.0..=12.0).contains(&r.size)
                 || !(1..=12).contains(&r.text.chars().count())
                 || r.speeds.is_empty()
@@ -324,14 +378,20 @@ impl Frame<'_> {
         for rep in 1..=r.repeats {
             match r.mode.as_str() {
                 "density" => {
-                    for n in [
+                    for (i, n) in [
                         1,
                         r.distance,
                         r.distance * 2,
                         r.distance * 5,
                         r.distance * 10,
                         r.distance * 20,
-                    ] {
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if !r.selected(i) {
+                            continue;
+                        }
                         legs.push_back(self.line(
                             r,
                             n,
@@ -351,6 +411,9 @@ impl Frame<'_> {
                     let n = (r.distance as f64 / r.segment).round() as u32;
                     for (i, name) in ["完整", "省 F", "省 G1/F", "仅变化轴"].iter().enumerate()
                     {
+                        if !r.selected(i) {
+                            continue;
+                        }
                         legs.push_back(self.line(
                             r,
                             n,
@@ -360,72 +423,105 @@ impl Frame<'_> {
                         legs.push_back(self.travel(0., 0., "返回起点")?);
                     }
                 }
-                "font" => {
-                    for &feed in &r.speeds {
-                        for &level in &r.levels {
-                            let pitch = r.size as f64 + 2.;
-                            let y0 = if r.ink { row as f64 * pitch } else { 0. };
-                            let mut code = String::new();
-                            let mut end = self.m;
-                            legs.push_back(self.travel(0., y0, "行首定位")?);
-                            for (j, src) in glyphs.iter().enumerate() {
-                                let mut p = src.clone();
-                                let mut fs = bh_config::model::FontsSetData::defaults(
-                                    &bh_config::DefaultConfig::default(),
-                                );
-                                fs.smoothing = level;
-                                fs.smooth_turns = r.smooth_turns;
-                                fs.simple = 0.;
-                                bh_layout::smoothing::finish(&mut p, &fs, 254);
-                                let mut down = false;
-                                for (t, x, y) in p.iter() {
-                                    let ([a, b], pos) = self.xy(
-                                        j as f64 * pitch + x as f64 / 10.,
-                                        y0 + y as f64 / 10.,
-                                        r.ink,
-                                    )?;
-                                    end = pos;
-                                    if t == bh_gcode::MOVE {
-                                        if down && r.ink {
-                                            writeln!(code, "{}", self.up).unwrap();
+                "micro" | "shape" | "repeat" => self.trials(r, rep, &mut row, &mut legs)?,
+                "font" | "rotate" => {
+                    let rotate = r.mode == "rotate";
+                    if rotate && (r.speeds.len() != 1 || r.levels.len() != 1) {
+                        return Err("旋转对照只支持一个速度与平滑档".into());
+                    }
+                    let mut index = 0;
+
+                    for turn in 0..if rotate { 4 } else { 1 } {
+                        for &feed in &r.speeds {
+                            for &level in &r.levels {
+                                index += 1;
+                                if !r.selected(index - 1) {
+                                    continue;
+                                }
+                                let pitch = r.size as f64 + 2.;
+                                let side = r.size as f64;
+                                let width = glyphs.len() as f64 * pitch - 2.;
+                                let y0 = offset;
+                                if r.ink {
+                                    offset += if turn % 2 == 0 { pitch } else { width + 2. };
+                                }
+                                let mut code = String::new();
+                                let mut end = self.m;
+                                legs.push_back(self.travel(0., y0, "行首定位")?);
+                                for (j, src) in glyphs.iter().enumerate() {
+                                    let mut p = src.clone();
+                                    let mut fs = bh_config::model::FontsSetData::defaults(
+                                        &bh_config::DefaultConfig::default(),
+                                    );
+                                    fs.smoothing = level;
+                                    fs.smooth_turns = r.smooth_turns;
+                                    fs.simple = 0.;
+                                    bh_layout::smoothing::finish(&mut p, &fs, 254);
+                                    let mut down = false;
+                                    for (t, x, y) in p.iter() {
+                                        let u = j as f64 * pitch + x as f64 / 10.;
+                                        let v = y as f64 / 10.;
+                                        let (xx, yy) = match turn {
+                                            0 => (u, v),
+                                            1 => (side - v, u),
+                                            2 => (width - u, side - v),
+                                            _ => (v, width - u),
+                                        };
+                                        let ([a, b], pos) =
+                                            self.target(xx, y0 + yy, r.ink, t != bh_gcode::MOVE)?;
+                                        end = pos;
+                                        if t == bh_gcode::MOVE {
+                                            if down && r.ink {
+                                                writeln!(code, "{}", self.up).unwrap();
+                                            }
+                                            writeln!(code, "G1 X{a:.3}Y{b:.3}F3000").unwrap();
+                                            down = false;
+                                        } else {
+                                            if !down && r.ink {
+                                                writeln!(code, "{}", self.down).unwrap();
+                                            }
+                                            down = true;
+                                            writeln!(code, "G1 X{a:.3}Y{b:.3}F{feed}").unwrap();
                                         }
-                                        writeln!(code, "G1 X{a:.3}Y{b:.3}F3000").unwrap();
-                                        down = false;
-                                    } else {
-                                        if !down && r.ink {
-                                            writeln!(code, "{}", self.down).unwrap();
-                                        }
-                                        down = true;
-                                        writeln!(code, "G1 X{a:.3}Y{b:.3}F{feed}").unwrap();
+                                    }
+                                    if down && r.ink {
+                                        writeln!(code, "{}", self.up).unwrap();
                                     }
                                 }
-                                if down && r.ink {
-                                    writeln!(code, "{}", self.up).unwrap();
+                                budget += code.len();
+                                if budget > 4_000_000 {
+                                    return Err("任务过大，请减少档位或重复数".into());
                                 }
+                                row += 1;
+                                legs.push_back(Leg {
+                                    code,
+                                    end,
+                                    label: if rotate {
+                                        format!("旋转 {}° F{feed} · {level}% #{rep}", turn * 90)
+                                    } else {
+                                        format!(
+                                            "第{row}组 {} {} F{feed} · {level}% #{rep}",
+                                            if r.smooth_turns { "V4" } else { "V3" },
+                                            if r.compact { "压缩" } else { "完整" }
+                                        )
+                                    },
+                                    measure: true,
+                                });
+                                legs.push_back(self.travel(0., 0., "返回起点")?);
                             }
-                            budget += code.len();
-                            if budget > 4_000_000 {
-                                return Err("任务过大，请减少档位或重复数".into());
-                            }
-                            row += 1;
-                            legs.push_back(Leg {
-                                code,
-                                end,
-                                label: format!(
-                                    "第{row}组 {} {} F{feed} · {level}% #{rep}",
-                                    if r.smooth_turns { "V4" } else { "V3" },
-                                    if r.compact { "压缩" } else { "完整" }
-                                ),
-                                measure: true,
-                            });
-                            legs.push_back(self.travel(0., 0., "返回起点")?);
                         }
                     }
                 }
                 _ => return Err("未知实验".into()),
             }
         }
+        if legs.len() < 2 {
+            return Err("没有可执行的实验组".into());
+        }
         if !r.back {
+            if let Some(trace) = &self.trace {
+                trace.borrow_mut().pop();
+            }
             legs.pop_back();
         }
         Ok(legs)
@@ -433,6 +529,20 @@ impl Frame<'_> {
 }
 
 impl SerialManager {
+    pub(crate) fn lab_watch(&mut self, profile: &MachineProfileConfig) -> Result<(), String> {
+        if self.lab.active() || self.lab.monitor.active {
+            return Err("已有实验或监控正在运行".into());
+        }
+        self.lab.watch(true);
+        let firmware = match &self.machine.controller.firmware {
+            FirmwareSettings::Grbl(g) => json!(g.kv),
+            _ => Value::Null,
+        };
+        self.lab.metadata = Some(
+            json!({"mode":"watch","axes":profile.axes,"baud":self.baud,"firmwareSettings":firmware}),
+        );
+        Ok(())
+    }
     pub(crate) fn lab_start(&mut self, p: &MachineProfileConfig, r: Request) -> Result<(), String> {
         if let Some(e) = self.busy_reason() {
             return Err(e.into());
@@ -453,30 +563,21 @@ impl SerialManager {
             || !g.z_off.is_finite()
             || !g.z_on.is_finite()
             || g.z_speed <= 0
+            || g.z_on == g.z_off
         {
             return Err("仅支持已设置抬落笔的步进写字机".into());
         }
+        let firmware = g.kv.clone();
         let (m, w) = self.read_idle(true)?;
         if !self.bounds.protected() {
             return Err("定位已失效".into());
         }
         let anchor = self.bounds.ready()?;
         let mut limits = self.bounds.limits.clone();
-        if !limits.prefs.paper_check {
-            limits.paper = None
-        }
-        if r.ink && r.mode == "font" && limits.prefs.paper_check {
-            let top = limits
-                .top_left()
-                .ok_or("请先标定纸张左上角，或确认手动放纸后在主界面关闭纸张保护")?;
-            if r.paper.iter().any(|v| !(1.0..=2000.).contains(v)) {
-                return Err("信纸尺寸异常".into());
-            }
-            let (x, y) = p.axes.to_machine_delta(r.paper[0], r.paper[1]);
-            limits.paper = Some([top, add(top, [x as f64, y as f64])]);
-        }
+        apply_paper(&mut limits, &p.axes, &r)?;
         limits.check(sub(m, anchor), false)?;
         let frame = Frame {
+            trace: None,
             axes: &p.axes,
             limits,
             anchor,
@@ -487,10 +588,10 @@ impl SerialManager {
         };
         let pending = frame.plan(&r)?;
         let metadata = json!({
-            "version":env!("CARGO_PKG_VERSION"),"build":"AxisInk-Flow-20261216",
+            "version":env!("CARGO_PKG_VERSION"),"build":"AxisInk-Lab-Paper-20261217","firmwareSettings":firmware,
             "request":r,"axes":p.axes,"baud":self.baud,"zUp":frame.up,"zDown":frame.down,
             "singleStep":p.settings.single_step,"spacingMm":2,"simple":0,
-            "startMPos":m,"wco":frame.w
+            "startMPos":m,"wco":frame.w,"endpoints":[]
         });
         self.lab = Lab {
             request: Some(r),
@@ -521,7 +622,7 @@ impl SerialManager {
         if let Some(r) = l
             .request
             .as_ref()
-            .filter(|r| r.mode == "font" && leg.measure)
+            .filter(|r| matches!(r.mode.as_str(), "font" | "rotate") && leg.measure)
         {
             self.machine
                 .stream_writing(&leg.code, now_ms(), r.compact, !r.ink);
@@ -560,13 +661,23 @@ impl SerialManager {
         if let Some(raw) = self.machine.controller.position_report.take() {
             if l.waiting && raw.starts_with("<Idle|") {
                 let leg = l.current.as_ref().unwrap();
-                if !report(&raw).is_ok_and(|(pos, _)| close(pos, leg.end)) {
+                let Ok((pos, _)) = report(&raw) else {
+                    self.bounds.invalidate();
+                    l.cancel("无法核对实验终点，已停止后续运动，请重新定位");
+                    return;
+                };
+                if !close(pos, leg.end) {
                     self.bounds.invalidate();
                     l.cancel("终点坐标不符，已取消后续运动，请重新定位");
                     return;
                 }
                 if leg.measure {
                     let m = &l.monitor;
+                    if let Some(meta) = l.metadata.as_mut() {
+                        if let Some(endpoints) = meta["endpoints"].as_array_mut() {
+                            endpoints.push(json!({"label":leg.label,"expectedMPos":leg.end,"reportedMPos":pos}));
+                        }
+                    }
                     l.rows.push(json!({"label":leg.label,"lines":m.lines,"bytes":m.tx,"send":l.sent,"ack":l.ack,"idle":ms,
  "latency":if m.matched>0{Some(m.latency/m.matched as f64)}else{None}}));
                 }
@@ -585,7 +696,7 @@ impl SerialManager {
         let l = &mut self.lab;
         l.heartbeat = Some(Instant::now());
         let m = &l.monitor;
-        json!({"samples":l.samples.len(),"running":l.active(),"watch":m.active,"message":l.message,"rows":l.rows,"tx":m.tx,"sent":m.lines,"acks":m.acks,
+        json!({"hasPaper":self.bounds.limits.top_left().is_some(),"paperCheck":self.bounds.limits.prefs.paper_check,"samples":l.samples.len(),"running":l.active(),"watch":m.active,"message":l.message,"rows":l.rows,"tx":m.tx,"sent":m.lines,"acks":m.acks,
  "baud":self.baud,"elapsed":m.elapsed(),"inflight":self.machine.streamer.in_flight(),"latency":if m.matched>0{Some(m.latency/m.matched as f64)}else{None},"fs":m.fs,"bf":m.bf,
  "remaining":l.pending.iter().filter(|a|a.measure).count()+usize::from(l.current.as_ref().is_some_and(|a|a.measure))})
     }
@@ -597,6 +708,10 @@ mod tests {
     use super::*;
     fn cfg() -> Request {
         Request {
+            confirmed_unmarked_paper: false,
+            group: None,
+            step: 0.1,
+            cycles: 10,
             compact: false,
             smooth_turns: false,
             mode: "density".into(),
@@ -617,12 +732,13 @@ mod tests {
     }
     fn frame(axes: &AxesData) -> Frame<'_> {
         Frame {
+            trace: None,
             axes,
             limits: Limits {
-                rail: Some([-300., 210.]),
+                rail: Some([300., 210.]),
                 ..Default::default()
             },
-            anchor: [3., 4.],
+            anchor: [-7., 4.],
             m: [-2., 10.],
             w: [-4., -2.],
             up: "G1 Z0".into(),
@@ -636,6 +752,150 @@ mod tests {
         a.y_axe_rev = false;
         a.paper_axes = true;
         a
+    }
+    #[test]
+    fn lab_paper_matches_downward_jog_and_note() {
+        let a = axes();
+        let mut f = frame(&a);
+        f.anchor = [0., 0.];
+        f.m = [150., 70.];
+        f.limits.rail = Some([300., 210.4]);
+        let mut r = cfg();
+        r.mode = "shape".into();
+        r.group = Some(5);
+        r.ink = true;
+        assert!(apply_paper(&mut f.limits, &a, &r).is_err());
+        r.confirmed_unmarked_paper = true;
+        apply_paper(&mut f.limits, &a, &r).unwrap();
+        assert!(f.plan(&r).is_ok());
+        f.m = [295., 70.];
+        assert!(f.plan(&r).is_err());
+        f.m = [150., 70.];
+        f.limits.paper_origin = Some([10., 20.]);
+        apply_paper(&mut f.limits, &a, &r).unwrap();
+        assert_eq!(f.limits.paper, Some([[10., 20.], [307., 230.]]));
+        assert_eq!(f.xy(10., 5., true).unwrap().1, [155., 80.]);
+        assert!(f.plan(&r).is_ok());
+        f.m = [1., 70.];
+        assert!(f.plan(&r).is_err());
+    }
+    #[test]
+    fn mechanics_groups_paths_and_limits() {
+        let a = axes();
+        let mut f = frame(&a);
+        for (mode, total) in [
+            ("micro", 8),
+            ("shape", 10),
+            ("repeat", 4),
+            ("density", 6),
+            ("compact", 4),
+        ] {
+            let mut r = cfg();
+            r.mode = mode.into();
+            for ink in [false, true] {
+                r.ink = ink;
+                let all = f.plan(&r).unwrap();
+                assert_eq!(all.iter().filter(|l| l.measure).count(), total);
+                assert_eq!(all.back().unwrap().end, f.m);
+                for leg in &all {
+                    assert!(!leg.code.contains('$'));
+                    assert_eq!(leg.code.contains("Z5"), ink && leg.measure);
+                    if ink && leg.measure {
+                        assert!(leg.code.ends_with("G1 Z0\n"));
+                    }
+                }
+                for i in 0..total {
+                    r.group = Some(i);
+                    r.back = false;
+                    let plan = f.plan(&r).unwrap();
+                    let last = plan.back().unwrap();
+                    assert!(last.measure);
+                    assert_eq!(plan.iter().filter(|l| l.measure).count(), 1);
+                    if mode == "micro" {
+                        assert_eq!(
+                            last.code.matches("G4 P0.2").count(),
+                            if i % 2 == 1 { 9 } else { 0 }
+                        );
+                        assert_eq!(
+                            last.end,
+                            if i % 4 >= 2 {
+                                f.m
+                            } else if i < 4 {
+                                [-2., 11.]
+                            } else {
+                                [-1., 10.]
+                            }
+                        );
+                    }
+                    if mode == "repeat" {
+                        assert_eq!(last.end, [3., 15.]);
+                        assert_eq!(last.code.matches("Z5").count(), usize::from(ink));
+                    }
+                }
+                r.group = Some(total);
+                assert!(f.plan(&r).is_err());
+                r.group = None;
+                r.back = true;
+            }
+        }
+        let mut r = cfg();
+        r.mode = "micro".into();
+        r.step = 5.;
+        assert!(f.plan(&r).is_err());
+        r.mode = "shape".into();
+        r.ink = true;
+        f.limits.paper = Some([[-6., 5.], [-4., 7.]]);
+        assert!(f.plan(&r).is_err());
+        f.limits.paper = None;
+        f.limits.rail = Some([10., 10.]);
+        assert!(f.plan(&r).is_err());
+    }
+
+    #[test]
+    fn partial_results_survive_cancel() {
+        let mut lab = Lab::default();
+        lab.rows.push(json!({"label":"已完成","idle":1.}));
+        let a = axes();
+        lab.pending = frame(&a).plan(&cfg()).unwrap();
+        lab.current = lab.pending.pop_front();
+        lab.cancel("停止");
+        assert!(!lab.active() && lab.pending.is_empty());
+        assert!(lab.export().contains("已完成"));
+    }
+
+    #[test]
+    #[ignore = "requires local fonts"]
+    fn rotation_uses_identical_glyphs() {
+        let a = axes();
+        let mut base = Vec::new();
+        for i in 0..4 {
+            let mut r = cfg();
+            r.mode = "rotate".into();
+            r.group = Some(i);
+            r.back = false;
+            r.levels = vec![100];
+            r.speeds = vec![1500];
+            let fonts = FontLib::open(crate::locate_app_dir().unwrap().join("gcodeFonts")).unwrap();
+            r.font = fonts.file_names().find(|v| v.contains("陈继世")).unwrap();
+            let data = preview(r, &a).unwrap();
+            let points: Vec<(f64, f64, bool)> =
+                serde_json::from_value(data["points"].clone()).unwrap();
+            if i == 0 {
+                base = points;
+                assert!(base.len() > 10);
+                continue;
+            }
+            assert_eq!(base.len(), points.len());
+            for (&(u, v, stroke), &(x, y, b)) in base.iter().zip(&points).skip(1) {
+                assert_eq!(stroke, b);
+                let expected = match i {
+                    1 => [6. - v, u],
+                    2 => [22. - u, 6. - v],
+                    _ => [v, 22. - u],
+                };
+                assert!(close([x, y], expected));
+            }
+        }
     }
     #[test]
     fn density_and_compression() {
@@ -663,7 +923,7 @@ mod tests {
                 prev = l.code.len();
                 assert_eq!(l.code.lines().count(), 100);
                 assert!(l.code.starts_with("G1 X"));
-                assert_eq!(l.end, if axis == "X" { [-2., 20.] } else { [-12., 10.] });
+                assert_eq!(l.end, if axis == "X" { [-2., 20.] } else { [8., 10.] });
             }
             assert!(p[7]
                 .code
@@ -673,7 +933,7 @@ mod tests {
                 .starts_with(if axis == "X" { "Y" } else { "X" }));
         }
         let mut bad = frame(&a);
-        bad.limits.rail = Some([-16., 20.]);
+        bad.limits.rail = Some([16., 20.]);
         assert!(bad.plan(&r).is_err());
     }
     #[test]
@@ -686,7 +946,7 @@ mod tests {
         }
         m.bounds = Bounds {
             limits: Limits {
-                rail: Some([-300., 210.]),
+                rail: Some([300., 210.]),
                 ..Default::default()
             },
             anchor: Some([0., 0.]),

@@ -50,6 +50,7 @@ pub struct Streamer {
     pause_pen_queued: bool,
     /// 当前暂停开始的时刻，以及累计暂停毫秒数（避免暂停时长污染动态 ETA）。
     paused_at: Option<i64>,
+    completed_ms: i64,
     paused_accum_ms: i64,
     /// `i`：暂停时记下的笔状态。
     saved_pen_up: bool,
@@ -102,6 +103,7 @@ impl Streamer {
             paused: false,
             pause_pen_queued: false,
             paused_at: None,
+            completed_ms: 0,
             paused_accum_ms: 0,
             saved_pen_up: false,
             in_flight: VecDeque::new(),
@@ -305,6 +307,8 @@ impl Streamer {
     pub fn is_paused(&self) -> bool {
         self.paused
     }
+
+    pub fn completed_ms(&self) -> i64 { self.completed_ms }
 
     /// 已用有效书写时间（毫秒，暂停期间自动冻结，与 `eta_ms` 同口径，避免出现已用时 > 预计总时）。
     pub fn elapsed_ms(&self, now: i64) -> i64 {
@@ -589,6 +593,7 @@ impl Streamer {
     fn send_more(&mut self, ctrl: &mut Controller, port: &mut Port, now: i64) {
         self.emit(ctrl, StreamEvent::Progress);
         if self.queue.is_empty() && self.paused_queue.is_empty() && self.in_flight.is_empty() && self.running {
+            self.completed_ms = self.elapsed_ms(now);
             self.running = false;
             self.emit(ctrl, StreamEvent::Complete);
             if self.auto_detach {

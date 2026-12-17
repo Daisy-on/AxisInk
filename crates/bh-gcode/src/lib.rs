@@ -202,7 +202,7 @@ struct Writer<'a> {
     app: AppSettings,
     rot: Option<Affine>,
     out: String,
-    // EBB
+    // 上一个旋转后的机器坐标，含空移终点。
     last: (f32, f32),
     err: [f32; 2],
     steps: (i32, i32),
@@ -360,6 +360,22 @@ impl<'a> Writer<'a> {
         self.delay(false);
     }
 
+    fn writing_feed(&self, x: f32, y: f32) -> i32 {
+        let base = self.s.feed_rate;
+        let Dialect::Grbl(g) = self.d else { return base };
+        if g.x_feed_reduction == 0 || g.pen_type != bh_serial::GrblPenType::Stepper || base <= 60 {
+            return base;
+        }
+        let dx = x - self.last.0;
+        let dy = y - self.last.1;
+        let len2 = dx * dx + dy * dy;
+        if len2 == 0.0 { return base; }
+        let horizontal = if g.swap_xy { dy } else { dx };
+        // 方向余弦平方使水平和竖直附近变化缓和，按整个百分点分档以便压缩。
+        let pct = (g.x_feed_reduction as f32 * horizontal * horizontal / len2).round();
+        ((base as f64 * (100.0 - pct as f64) / 100.0).round() as i32).max(60)
+    }
+
     /// 输出单点移动指令：先应用全局旋转，再按当前方言格式化坐标行。
     fn point(&mut self, x: f32, y: f32, rapid: bool) {
         let mut p = [x, y];
@@ -372,8 +388,9 @@ impl<'a> Writer<'a> {
                 let l = if rapid {
                     format!("G0 X{}Y{}F{}", fmt::decimal3(x), fmt::decimal3(y), self.s.jog_speed)
                 } else {
-                    format!("G1 X{}Y{}F{}", fmt::decimal3(x), fmt::decimal3(y), self.s.feed_rate)
+                    format!("G1 X{}Y{}F{}", fmt::decimal3(x), fmt::decimal3(y), self.writing_feed(x, y))
                 };
+                self.last = (x, y);
                 self.line(&l);
             }
             Dialect::Ebb(e) => {

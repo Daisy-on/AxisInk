@@ -72,6 +72,10 @@ pub struct Settings {
     pub compact_grbl: bool,
     #[serde(default = "default_note_lift")]
     pub note_lift_mm: f32,
+    #[serde(default)]
+    pub x_feed_enabled: bool,
+    #[serde(default = "default_x_reduction")]
+    pub x_feed_reduction: i32,
     pub auto_set_zero: bool,
     pub offset_x: f32,
     pub offset_y: f32,
@@ -84,6 +88,7 @@ pub struct Settings {
     pub extra: Map<String, Value>,
 }
 
+fn default_x_reduction() -> i32 { 30 }
 fn default_note_lift() -> f32 { 3.0 }
 
 impl Settings {
@@ -101,6 +106,8 @@ impl Settings {
             update_status: false,
             compact_grbl: false,
             note_lift_mm: default_note_lift(),
+            x_feed_enabled: false,
+            x_feed_reduction: default_x_reduction(),
             single_step: d.bool("single_step_command", false),
             auto_set_zero: d.bool("auto_set_zero", false),
             offset_x: d.float("offset_x", 0.0),
