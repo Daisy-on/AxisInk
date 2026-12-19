@@ -131,7 +131,11 @@ impl Transport for SerialTransport {
         match self.port.as_mut() {
             Some(p) => {
                 io::Write::write_all(p, data)?;
-                io::Write::flush(p)
+                // Windows flush waits for the driver to drain the entire TX queue.
+                // Firmware acknowledgements still govern the send window.
+                #[cfg(not(windows))]
+                io::Write::flush(p)?;
+                Ok(())
             }
             None => Err(io::Error::new(io::ErrorKind::NotConnected, "串口已关闭")),
         }
@@ -142,7 +146,7 @@ impl Transport for SerialTransport {
             // 先看驱动缓冲区里有没有字节：没有就立刻返回，不阻塞等满读超时。
             // 标准 是 jssc 收到字节即回调，应答到了马上处理；
             // 这里配合后台线程的短轮询，避免每条 ok 都晚几十毫秒、逐行模式（EBB / 单步）写得断断续续。
-            Some(p) if p.bytes_to_read().map(|n| n == 0).unwrap_or(false) => Ok(0),
+            Some(p) if p.bytes_to_read()? == 0 => Ok(0),
             Some(p) => match io::Read::read(p, buf) {
                 Ok(n) => Ok(n),
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(0),

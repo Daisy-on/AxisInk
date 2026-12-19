@@ -166,7 +166,10 @@ impl Port {
         };
         let mut buf = [0u8; RX_BUFFER_CAPACITY];
         for _ in 0..64 {
-            match t.read(&mut buf) {
+            // Reserve space for the partial line. Otherwise the splitter drops the
+            // entire next chunk, including any status or handshake lines in it.
+            let room = RX_BUFFER_CAPACITY - self.rx.pending().len();
+            match t.read(&mut buf[..room]) {
                 Ok(0) => break,
                 Ok(n) => lines.extend(self.rx.push(&buf[..n])),
                 Err(e) => {
@@ -197,6 +200,18 @@ impl Port {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_read_after_partial_line_keeps_status() {
+        let mock = crate::MockTransport::new();
+        let mut port = Port::new("\r\n");
+        port.attach(Box::new(mock.clone()));
+        mock.push_rx("o");
+        mock.push_rx(format!("k\r\n{}<Idle|MPos:1,2,0>\r\n", "ok\r\n".repeat(256)));
+        let lines = port.read_lines();
+        assert_eq!(lines.len(), 258);
+        assert_eq!(lines.last().unwrap(), "<Idle|MPos:1,2,0>");
+    }
 
     #[test]
     fn splits_crlf_and_keeps_tail() {

@@ -172,7 +172,7 @@ function toast(msg) {
   el.textContent = msg;
   el.classList.add("show");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove("show"), 3000);
+  toastTimer = setTimeout(() => el.classList.remove("show"), String(msg).startsWith("本页超出") ? 10000 : 3000);
 }
 
 function setDocTitle(name) {
@@ -658,7 +658,7 @@ async function refreshActiveMode(reroll = false) {
       if (seq !== refreshModeSeq) return;
       applyExcelSnapshotToUi(snap, true);
     } else if (m === 0) {
-      const p = state.noteParams;
+      const p = { ...state.noteParams };
       const fonts = effectiveFonts(p.fonts);
       const chances = effectiveChances(fonts, p.chances);
       const [resp, bounds] = await Promise.all([
@@ -669,7 +669,7 @@ async function refreshActiveMode(reroll = false) {
       ]);
       if (seq !== refreshModeSeq) return;
       updateMotionPanel(bounds);
-      stageCanvas.setPreviewPages(m, resp, state.activePage);
+      stageCanvas.setPreviewPages(m, resp, state.activePage, p);
       applyStats(resp.stats, resp.pageCount);
     } else if (m === 1) {
       if (!state.wordUi.initialized) {
@@ -2537,8 +2537,10 @@ function applyTelemetry(tel) {
   const pillTxt = document.getElementById("top-conn-text");
   const connBtn = document.getElementById("btn-connect");
   if (tel.portOpen) {
-    pill.classList.add("online");
-    pillTxt.textContent = `已连接 ${tel.portName.replace(" (无串口模拟演练)", "")}`;
+    pill.classList.toggle("online", !!tel.connected);
+    pillTxt.textContent = tel.connected
+      ? `已连接 ${tel.portName.replace(" (无串口模拟演练)", "")}`
+      : `${tel.portName} · 等待握手`;
     connBtn.textContent = "断开";
     connBtn.classList.remove("btn-primary");
   } else {
@@ -2554,7 +2556,7 @@ function applyTelemetry(tel) {
   if (baudSel) baudSel.disabled = !!tel.portOpen;
   if (refreshPortBtn) refreshPortBtn.disabled = !!tel.portOpen;
 
-  const manualDisabled = !tel.portOpen || !!tel.isStreaming;
+  const manualDisabled = !tel.portOpen || !tel.connected || !!tel.isStreaming;
   document.querySelectorAll("#manual-jog-card button:not(#btn-quick-sim), #manual-jog-card input").forEach((el) => {
     el.disabled = el.id === "btn-grbl-estop" ? !tel.portOpen : manualDisabled;
   });
@@ -2562,7 +2564,9 @@ function applyTelemetry(tel) {
 
   const statusLine = document.getElementById("dev-status-line");
   statusLine.classList.toggle("needs-attention", /^(Alarm|Hold|硬件警报|报警)/.test(tel.statusText));
-  statusLine.textContent = `状态：${tel.statusText}`;
+  statusLine.textContent = tel.portOpen && !tel.connected
+    ? "串口已打开，等待固件握手。若长时间无响应，确认机器停稳后断开并重连。"
+    : `状态：${tel.statusText}`;
   // 连上后在状态栏右侧显示固件版本
   const fwText = tel.portOpen && tel.firmwareVersion ? `固件版本：${tel.firmwareVersion}` : "";
   const fwEl = document.getElementById("status-fw");
@@ -2596,7 +2600,7 @@ function applyTelemetry(tel) {
   renderQueueList(tel.queue);
   const qStartBtn = document.getElementById("btn-queue-start");
   if (qStartBtn) {
-    qStartBtn.disabled = !tel.portOpen || !!tel.isStreaming || !(tel.queue && tel.queue.length);
+    qStartBtn.disabled = !tel.portOpen || !tel.connected || !!tel.isStreaming || !(tel.queue && tel.queue.length);
     qStartBtn.textContent = tel.queueRunning ? "队列运行中" : "启动队列";
   }
   const qSetCopiesBtn = document.getElementById("btn-q-setcopies");
@@ -2636,7 +2640,7 @@ function applyTelemetry(tel) {
     }
   }
 
-  document.getElementById("btn-start-write").disabled = !tel.portOpen || !!tel.isStreaming;
+  document.getElementById("btn-start-write").disabled = !tel.portOpen || !tel.connected || !!tel.isStreaming;
   const pauseBtn = document.getElementById("btn-pause-write");
   pauseBtn.disabled = !tel.isStreaming;
   pauseBtn.innerHTML = tel.isPaused ? `${icon("play", 12)}<span>继续书写</span>` : `${icon("pause", 12)}<span>暂停</span>`;
@@ -4360,11 +4364,24 @@ async function bootstrap() {
 
   // 300ms 遥测与本地 HTTP API（含 /open）增量同步
   let heartbeatBusy = false;
+  let serialBusySince = null;
   setInterval(async () => {
     if (heartbeatBusy) return;
     heartbeatBusy = true;
     try {
       const hb = await invoke("get_telemetry");
+      if (!hb) {
+        serialBusySince ??= performance.now();
+        if (performance.now() - serialBusySince > 2000) {
+          document.getElementById("top-conn-pill").classList.remove("online");
+          document.getElementById("top-conn-text").textContent = "串口状态未更新";
+          const line = document.getElementById("dev-status-line");
+          line.classList.add("needs-attention");
+          line.textContent = "暂时无法获取机器状态。请勿重复发送动作，确认停稳后检查 USB 连接。";
+        }
+        return;
+      }
+      serialBusySince = null;
       applyTelemetry(hb.telemetry);
 
       if (hb.apiOpenEvent) {

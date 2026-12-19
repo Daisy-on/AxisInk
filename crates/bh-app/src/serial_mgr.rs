@@ -497,6 +497,7 @@ fn build_serial_parts(profile: &MachineProfileConfig) -> (SerialDialect, AppSett
                 GrblType::ServoBachin => GrblPenType::ServoBachin,
             },
             eco_servo: profile.grbl.eco_servo,
+            swap_xy: profile.axes.revxy,
             z_on: profile.grbl.z_on,
             z_off: profile.grbl.z_off,
             laser_s: profile.grbl.laser_s,

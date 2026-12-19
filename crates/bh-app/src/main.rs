@@ -395,6 +395,23 @@ pub(crate) struct SharedState {
     pub(crate) export_progress: Arc<Mutex<ExportProgressSnapshot>>,
 }
 
+impl SharedState {
+    // Never queue a movement behind a stalled driver. Allow a short poll to finish.
+    fn serial_for_command(&self) -> Result<std::sync::MutexGuard<'_, SerialManager>, String> {
+        use std::sync::TryLockError;
+        let start = std::time::Instant::now();
+        loop {
+            match self.serial.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::Poisoned(_)) => return Err("串口状态锁异常".into()),
+                Err(TryLockError::WouldBlock) if start.elapsed() < Duration::from_millis(120) =>
+                    std::thread::sleep(Duration::from_millis(2)),
+                Err(_) => return Err("串口忙，本次操作未发送。若机器仍在异常运动，请立即切断机器电源。".into()),
+            }
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InitStateResp {
@@ -632,7 +649,8 @@ fn save_profile_config(
     only_section: Option<String>,
 ) -> Result<MachineProfileConfig, String> {
     let mut inner = state.inner.lock().map_err(|_| "状态锁异常")?;
-    if state.serial.lock().map_err(|_| "串口锁异常")?.lab.active() { return Err("实验进行中".into()); }
+    let mut ser = state.serial_for_command()?;
+    if ser.lab.active() { return Err("实验进行中".into()); }
     inner.profile = profile.clone();
     if let Some(m) = inner.machines.iter_mut().find(|m| m.name == profile.machine.name) {
         *m = profile.machine.clone();
@@ -646,9 +664,8 @@ fn save_profile_config(
         }
         doc.bump_revision();
     }
-    if let Ok(mut ser) = state.serial.lock() {
-        ser.reconfigure(&profile);
-    }
+    ser.reconfigure(&profile);
+    drop(ser);
     if persist_to_disk {
         if let Some(dir) = &inner.config_dir {
             let mname = profile.machine.name.as_deref().unwrap_or("");
@@ -678,7 +695,7 @@ fn save_profile_config(
 /// 书写中不能换机器 / 导入设置：换机型会断开串口把书写腰斩（也不抬笔），同机型则会中途换掉参数。
 /// 标准 运行中没有这些入口（机器只在启动时选，导入设置后直接重启）。
 pub(crate) fn ensure_machine_idle(state: &SharedState, action: &str) -> Result<(), String> {
-    let ser = state.serial.lock().map_err(|_| "串口状态锁异常")?;
+    let ser = state.serial_for_command()?;
     match ser.busy_reason() {
         Some(why) => Err(format!("{why}，不能{action}，请先停止或等待完成")),
         None => Ok(()),
@@ -695,6 +712,7 @@ fn switch_or_create_machine(
 ) -> Result<(Vec<MachineData>, MachineProfileConfig), String> {
     ensure_machine_idle(&state, "切换机器")?;
     let mut inner = state.inner.lock().map_err(|_| "状态锁异常")?;
+    let mut ser = state.serial_for_command()?;
     let trimmed = name.trim();
     let exists = inner.machines.iter().any(|m| m.name.as_deref() == Some(trimmed));
     if create.unwrap_or(false) {
@@ -733,9 +751,8 @@ fn switch_or_create_machine(
         }
         doc.bump_revision();
     }
-    if let Ok(mut ser) = state.serial.lock() {
-        ser.reconfigure(&profile);
-    }
+    ser.reconfigure(&profile);
+    drop(ser);
     if persist_to_disk {
         if let Some(dir) = &inner.config_dir {
             dir.save_machines(&inner.machines).map_err(|e| e.to_string())?;
@@ -4534,14 +4551,14 @@ fn clear_external_gcode(state: State<'_, SharedState>) -> Result<(), String> {
 
 #[tauri::command]
 fn serial_connect(state: State<'_, SharedState>, port: String, baud: u32) -> Result<TelemetrySnapshot, String> {
-    let mut ser = state.serial.lock().map_err(|_| "串口锁异常")?;
+    let mut ser = state.serial_for_command()?;
     ser.connect(&port, baud)?;
     Ok(ser.snapshot())
 }
 
 #[tauri::command]
 fn serial_disconnect(state: State<'_, SharedState>) -> Result<TelemetrySnapshot, String> {
-    let mut ser = state.serial.lock().map_err(|_| "串口锁异常")?;
+    let mut ser = state.serial_for_command()?;
     ser.disconnect();
     Ok(ser.snapshot())
 }
@@ -4565,19 +4582,19 @@ enum SerialActionCmd {
 
 #[tauri::command]
 fn grbl_emergency_stop(state: State<'_, SharedState>) -> Result<TelemetrySnapshot, String> {
-    let mut ser = state.serial.lock().map_err(|_| "串口锁异常，若仍在运动请立即切断机器电源")?;
+    let mut ser = state.serial_for_command()?;
     ser.emergency_stop()?;
     Ok(ser.snapshot())
 }
 
 #[tauri::command]
 fn set_motion_preferences(state: State<'_, SharedState>, prefs: serial_mgr::bounds::Preferences) -> Result<serde_json::Value,String> {
-    state.serial.lock().map_err(|_| "串口锁异常")?.set_preferences(prefs)
+    state.serial_for_command()?.set_preferences(prefs)
 }
 
 #[tauri::command]
 async fn export_lab(state: State<'_, SharedState>) -> Result<bool, String> {
-    let text = state.serial.lock().map_err(|_| "串口锁异常")?.lab.export();
+    let text = state.serial_for_command()?.lab.export();
     let Some(path) = rfd::FileDialog::new().set_file_name("AxisInk-lab.csv")
         .add_filter("CSV", &["csv"]).save_file() else { return Ok(false) };
     if !path.extension().is_some_and(|s| s.eq_ignore_ascii_case("csv")) {
@@ -4590,7 +4607,7 @@ async fn export_lab(state: State<'_, SharedState>) -> Result<bool, String> {
 #[tauri::command]
 fn motion_lab(state:State<'_,SharedState>,op:String,request:Option<serial_mgr::bounds::lab::Request>)->Result<Value,String>{
     let profile=if matches!(op.as_str(),"preview"|"start"|"watch"){Some(state.inner.lock().map_err(|_|"状态锁异常")?.profile.clone())}else{None};
-    let mut ser=state.serial.lock().map_err(|_|"串口锁异常")?;
+    let mut ser=state.serial_for_command()?;
     match op.as_str(){
         "preview"=>return serial_mgr::bounds::lab::preview(request.ok_or("缺少实验参数")?,&profile.unwrap().axes),
         "status"=>{},
@@ -4607,7 +4624,7 @@ fn motion_lab(state:State<'_,SharedState>,op:String,request:Option<serial_mgr::b
 
 #[tauri::command]
 fn motion_bounds(state: State<'_, SharedState>, op: String) -> Result<serde_json::Value, String> {
-    state.serial.lock().map_err(|_| "串口锁异常")?.calibrate(&op)
+    state.serial_for_command()?.calibrate(&op)
 }
 
 #[tauri::command]
@@ -4623,7 +4640,7 @@ fn serial_action(state: State<'_, SharedState>, action: SerialActionCmd) -> Resu
             inner.profile.advanced.macro3.clone().unwrap_or_default(),
         )
     };
-    let mut ser = state.serial.lock().map_err(|_| "串口锁异常")?;
+    let mut ser = state.serial_for_command()?;
     if !ser.machine.port.is_open() {
         return Err("尚未连接写字机".into());
     }
@@ -4704,21 +4721,21 @@ fn stream_start(state: State<'_, SharedState>, active_page: usize, confirmed: Op
         let inner = state.inner.lock().map_err(|_| "状态锁异常")?;
         (build_active_page_gcode(&inner, active_page)?, current_stream_trace_ctx(&inner))
     };
-    let mut ser = state.serial.lock().map_err(|_| "串口锁异常")?;
+    let mut ser = state.serial_for_command()?;
     ser.start_stream_with_ctx(&gcode, tc, confirmed.unwrap_or(false))?;
     Ok(ser.snapshot())
 }
 
 #[tauri::command]
 fn stream_pause_resume(state: State<'_, SharedState>) -> Result<TelemetrySnapshot, String> {
-    let mut ser = state.serial.lock().map_err(|_| "串口锁异常")?;
+    let mut ser = state.serial_for_command()?;
     ser.toggle_pause();
     Ok(ser.snapshot())
 }
 
 #[tauri::command]
 fn stream_stop(state: State<'_, SharedState>) -> Result<TelemetrySnapshot, String> {
-    let mut ser = state.serial.lock().map_err(|_| "串口锁异常")?;
+    let mut ser = state.serial_for_command()?;
     ser.stop_stream();
     Ok(ser.snapshot())
 }
@@ -4727,7 +4744,7 @@ fn stream_stop(state: State<'_, SharedState>) -> Result<TelemetrySnapshot, Strin
 
 #[tauri::command]
 fn fw_state(state: State<'_, SharedState>) -> Result<FwParamsSnapshot, String> {
-    let ser = state.serial.lock().map_err(|_| "串口锁异常")?;
+    let ser = state.serial_for_command()?;
     Ok(ser.fw_snapshot())
 }
 
@@ -4754,7 +4771,7 @@ struct FwActionResp {
 
 #[tauri::command]
 fn fw_action(state: State<'_, SharedState>, action: FwActionCmd) -> Result<FwActionResp, String> {
-    let mut ser = state.serial.lock().map_err(|_| "串口锁异常")?;
+    let mut ser = state.serial_for_command()?;
     let written = match action {
         FwActionCmd::Read => {
             ser.fw_read()?;
@@ -4818,7 +4835,7 @@ fn fw_import_grbl(path: String) -> Result<Vec<(i32, f32)>, String> {
 
 #[tauri::command]
 fn sd_state(state: State<'_, SharedState>, dir: String) -> Result<SdSnapshot, String> {
-    let ser = state.serial.lock().map_err(|_| "串口锁异常")?;
+    let ser = state.serial_for_command()?;
     Ok(ser.sd_snapshot(&dir))
 }
 
@@ -4834,7 +4851,7 @@ enum SdActionCmd {
 
 #[tauri::command]
 fn sd_action(state: State<'_, SharedState>, action: SdActionCmd, dir: String) -> Result<SdSnapshot, String> {
-    let mut ser = state.serial.lock().map_err(|_| "串口锁异常")?;
+    let mut ser = state.serial_for_command()?;
     match action {
         SdActionCmd::Refresh => ser.sd_refresh()?,
         SdActionCmd::Init => ser.sd_init()?,
@@ -4872,7 +4889,7 @@ fn sd_upload(
             vec![(base, build_active_page_gcode(&inner, active_page)?)]
         }
     };
-    let mut ser = state.serial.lock().map_err(|_| "串口锁异常")?;
+    let mut ser = state.serial_for_command()?;
     ser.sd_upload(jobs)?;
     Ok(ser.sd_snapshot(""))
 }
@@ -4931,8 +4948,12 @@ struct HeartbeatResp {
 }
 
 #[tauri::command]
-fn get_telemetry(state: State<'_, SharedState>) -> Result<HeartbeatResp, String> {
-    let telemetry = state.serial.lock().map_err(|_| "串口锁异常")?.snapshot();
+fn get_telemetry(state: State<'_, SharedState>) -> Result<Option<HeartbeatResp>, String> {
+    let telemetry = match state.serial.try_lock() {
+        Ok(mut ser) => ser.snapshot(),
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+        Err(_) => return Err("串口锁异常".into()),
+    };
     let (api_active_tab, api_element_count, api_revision) = state
         .doc
         .lock()
@@ -4954,13 +4975,13 @@ fn get_telemetry(state: State<'_, SharedState>) -> Result<HeartbeatResp, String>
         }
         i.pending_api_open.take()
     });
-    Ok(HeartbeatResp {
+    Ok(Some(HeartbeatResp {
         telemetry,
         api_active_tab,
         api_element_count,
         api_revision,
         api_open_event,
-    })
+    }))
 }
 
 /// 启动时按上次退出时记下的状态恢复窗口（`MainWindowData.state`，6 = 最大化）。
@@ -5029,20 +5050,20 @@ fn confirm_exit(app: tauri::AppHandle) {
     let streaming = app
         .state::<SharedState>()
         .serial
-        .lock()
-        .map(|s| s.snapshot_is_streaming())
-        .unwrap_or(false);
+        .try_lock()
+        .map(|s| s.snapshot_is_streaming()).map_err(|_| ());
     // 系统对话框会阻塞，放到单独线程，不卡界面消息循环
     std::thread::spawn(move || {
-        let mut desc = String::from("你是否想要退出该程序吗？");
-        if streaming {
-            desc.push_str("\n\n正在书写，退出会中断书写。");
-        }
+        let desc = match &streaming {
+            Ok(false) => "确认退出程序吗？",
+            Ok(true) => "正在书写，退出会中断书写。确认退出吗？",
+            Err(_) => "无法确认机器状态，退出程序后机器可能继续运动。请确认已停稳再退出。确认退出吗？",
+        };
         let yes = rfd::MessageDialog::new()
             .set_title("确认退出")
             .set_description(desc)
             .set_buttons(rfd::MessageButtons::YesNo)
-            .set_level(if streaming { rfd::MessageLevel::Warning } else { rfd::MessageLevel::Info })
+            .set_level(if !matches!(streaming, Ok(false)) { rfd::MessageLevel::Warning } else { rfd::MessageLevel::Info })
             .show()
             == rfd::MessageDialogResult::Yes;
         ASKING.store(false, Ordering::SeqCst);

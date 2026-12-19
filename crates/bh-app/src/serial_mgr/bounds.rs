@@ -338,10 +338,18 @@ fn first_stroke(code: &str) -> Result<Pt, String> {
 }
 
 fn check_lines(l: &Limits, origin: Pt, code: &str) -> Result<(), String> {
+    check_page(l, origin, code, None)
+}
+
+// Only a tip-aligned page translates when the user jogs the pen.
+fn check_page(l: &Limits, origin: Pt, code: &str, swap: Option<bool>) -> Result<(), String> {
+    let mut low = [f64::INFINITY; 2];
+    let mut high = [f64::NEG_INFINITY; 2];
+    let mut violation = None;
     let mut mm = false;
     let mut absolute = false;
     for (i, line) in code.lines().enumerate() {
-        let bad = || format!("第 {} 行无法验证边界，已阻止发送：{}", i + 1, line);
+        let bad = || format!("G-code 第 {} 条指令无法验证边界，已阻止发送：{}", i + 1, line);
         let s = line.replace(' ', "");
         match s.as_str() {
             "" | "M5" => continue,
@@ -379,14 +387,45 @@ fn check_lines(l: &Limits, origin: Pt, code: &str) -> Result<(), String> {
             .or_else(|| move_part.strip_prefix("G1X"))
             .ok_or_else(bad)?;
         let (x, y) = xy.split_once('Y').ok_or_else(bad)?;
-        l.check(
-            add(
-                origin,
-                [number(x).ok_or_else(bad)?, number(y).ok_or_else(bad)?],
-            ),
-            true,
-        )
-        .map_err(|e| format!("第 {} 行{e}", i + 1))?;
+        let p = add(origin, [number(x).ok_or_else(bad)?, number(y).ok_or_else(bad)?]);
+        if violation.is_none() {
+            violation = l.check(p, true).err();
+        }
+        for j in 0..2 {
+            low[j] = low[j].min(p[j]);
+            high[j] = high[j].max(p[j]);
+        }
+    }
+    if let Some(err) = violation {
+        let Some(swapped) = swap else { return Err(format!("轨迹{err}")); };
+        let rail = l.safe_rect()?;
+        let mut hints = Vec::new();
+        for j in 0..2 {
+            let mut min = rail[0][j].min(rail[1][j]);
+            let mut max = rail[0][j].max(rail[1][j]);
+            if let Some(paper) = l.paper {
+                min = min.max(paper[0][j].min(paper[1][j]));
+                max = max.min(paper[0][j].max(paper[1][j]));
+            }
+            let (a, b) = (min - low[j], max - high[j]);
+            let horizontal = (j == 0) != swapped;
+            let (neg, pos, dim) = if horizontal { ("左", "右", "宽") } else { ("上", "下", "高") };
+            if a > b + 1e-7 {
+                hints.push(format!("整页过{dim}，平移放不下，请缩小排版或调整纸张位置后重新记录纸角"));
+            } else if a > 1e-7 || b < -1e-7 {
+                let delta = if a > 0. { a } else { b };
+                let dir = if delta * rail[1][j] > 0. { pos } else { neg };
+                let mm = ((delta.abs() - 1e-7) * 10.).ceil() / 10.;
+                let step = mm.copysign(delta);
+                if step < a - 1e-7 || step > b + 1e-7 {
+                    hints.push(format!("可调范围不足 0.1 mm，请缩小排版{dim}度"));
+                } else {
+                    hints.push(format!("向{dir}点动 {mm:.1} mm"));
+                }
+            }
+        }
+        let kind = if err.starts_with("超出导轨安全") { "导轨安全" } else { "纸张" };
+        return Err(format!("本页超出{kind}边界。{}。调整后核对首笔再开始。", hints.join("，")));
     }
     Ok(())
 }
@@ -421,18 +460,29 @@ fn clip_delta(rect: Rect, q: Pt, d: Pt) -> Result<(Pt, bool), String> {
 
 impl SerialManager {
     fn read_idle(&mut self, need_offset: bool) -> Result<(Pt, Option<Pt>), String> {
-        if !self.machine.port.is_open()
-            || !self.machine.controller.is_connected()
-            || self.machine.controller.dialect != SerialDialect::Grbl
-        {
+        if !self.machine.port.is_open() || self.machine.controller.dialect != SerialDialect::Grbl {
             return Err("请先连接 GRBL 写字机".into());
         }
-        let ev = self.machine.poll(now_ms());
-        self.absorb_events(ev);
+        // A delayed startup banner can still be queued when the user clicks.
+        for _ in 0..20 {
+            let ev = self.machine.poll(now_ms());
+            self.absorb_events(ev);
+            if self.machine.controller.is_connected() && !self.machine.controller.is_reading_settings() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !self.machine.controller.is_connected() {
+            return Err("串口已打开，但未收到 GRBL 握手。请确认设备停稳后重新连接。".into());
+        }
+        if self.machine.controller.is_reading_settings() {
+            return Err("GRBL 参数尚未读完，暂不能确认坐标单位，请检查通信日志。".into());
+        }
+        let mut got_position = false;
         self.machine.controller.position_report = None;
         // Let a just-sent jog reach the planner before requesting a fresh sample.
         std::thread::sleep(Duration::from_millis(45));
-        for _ in 0..if need_offset { 15 } else { 3 } {
+        for _ in 0..if need_offset { 20 } else { 8 } {
             self.machine.port.write_byte(b'?');
             for _ in 0..10 {
                 std::thread::sleep(Duration::from_millis(15));
@@ -453,10 +503,18 @@ impl SerialManager {
                     if !need_offset || w.is_some() {
                         return Ok((m, w));
                     }
+                    got_position = true;
+                    break;
                 }
             }
         }
-        Err("未取得最新机器坐标或工作偏移，已阻止操作".into())
+        let reason = if got_position {
+            "已收到机器坐标，但缺少工作偏移 WCO，请检查状态报告。"
+        } else {
+            "控制板未响应坐标查询，未发送移动指令。请确认 USB 连接和设备状态后重试。"
+        };
+        self.push_log(format!("[位置查询] {reason}"));
+        Err(reason.into())
     }
     pub fn set_preferences(&mut self, prefs: Preferences) -> Result<serde_json::Value, String> {
         if let Some(e) = self.busy_reason() {
@@ -634,7 +692,8 @@ impl SerialManager {
                     out.push('\n')
                 }
             }
-            check_lines(&limits, origin, &out[start..])?;
+            let swap = matches!(&self.machine.controller.firmware, FirmwareSettings::Grbl(g) if g.swap_xy);
+            check_page(&limits, origin, &out[start..], Some(swap))?;
             *full = out;
             return Ok(());
         }
@@ -668,6 +727,17 @@ impl SerialManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tip_hint_uses_whole_page_and_checks_opposite_edge() {
+        let l = Limits { rail: Some([300., 210.4]), ..Default::default() };
+        let code = "G21\nG90\nG0 X15Y20F4000\nG1 X25Y207.498F4000\nG1 X30Y209.62F4000";
+        let msg = check_page(&l, [0., 0.], code, Some(true)).unwrap_err();
+        assert!(msg.contains("向左点动 2.3 mm"), "{msg}");
+        check_page(&l, [0., -2.3], code, Some(true)).unwrap();
+        let wide = format!("{code}\nG1 X30Y1F4000");
+        assert!(check_page(&l, [0., 0.], &wide, Some(true)).unwrap_err().contains("平移放不下"));
+    }
+
     #[test]
     fn bounds_paths() {
         let l = Limits {
@@ -955,6 +1025,24 @@ mod tests {
         mgr.start_stream_with_ctx(body, tc, true).unwrap();
         assert!(mgr.snapshot_is_streaming());
         mgr.emergency_stop().unwrap();
+    }
+
+    #[test]
+    fn delayed_position_after_handshake_is_fresh() {
+        let mut mgr = SerialManager::new(&super::super::tests::test_profile(MachineType::Grbl));
+        let port = bh_serial::MockTransport::new();
+        mgr.machine.connect(Box::new(port.clone()), "mock", 115200, now_ms());
+        port.push_rx("Grbl 1.1h ['$' for help]\r\n$13=0\r\nok\r\n<Idle|MPos:1,2,0>\r\n");
+        let mut count = 0;
+        port.set_responder(move |bytes| {
+            if bytes == b"?" {
+                count += 1;
+                if count == 4 { return b"<Idle|MPos:42,33,0>\r\n".to_vec() }
+            }
+            vec![]
+        });
+        assert_eq!(mgr.read_idle(false).unwrap().0, [42., 33.]);
+        assert!(port.written_string().ends_with("????"));
     }
 
     #[test]

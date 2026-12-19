@@ -432,7 +432,14 @@ export class WorkshopCanvas {
     ctx.restore();
   }
 
-  setPreviewPages(mode, resp, activePage = 0) {
+  setPreviewPages(mode, resp, activePage = 0, note = null) {
+    // 与本次排版使用同一份参数，关闭横线显示后仍可量距。
+    this.noteRows = note && {
+      left: Math.max(0, note.leftGapMm),
+      top: Math.max(0, note.topGapMm),
+      step: Math.max(1, resp.pageHeightMm - Math.max(0, note.topGapMm) - Math.max(0, note.bottomGapMm)) / note.lineNum,
+      count: note.lineNum,
+    };
     if (this.dragState && this.dragState.kind !== "pan") {
       this.dragState = null;
       this.snapGuides = { xs: [], ys: [] };
@@ -1780,6 +1787,108 @@ export class WorkshopCanvas {
       }
     }
     ctx.stroke();
+    ctx.restore();
+
+    if (this.mode === 0 && polys.length) {
+      this._paintFirstPoint(ctx, s, polys[0][0]);
+    }
+  }
+
+  _paintFirstPoint(ctx, s, [x, y]) {
+    const dot = Math.max(1.5, 0.28 * s);
+    const ring = dot + 4;
+    ctx.save();
+    ctx.translate(this.panX + x * s, this.panY + y * s);
+    if (this.noteRows) this._paintFirstRulers(ctx, s, x, y, ring);
+    ctx.beginPath();
+    ctx.arc(0, 0, ring, 0, Math.PI * 2);
+    ctx.lineWidth = 2.6;
+    ctx.strokeStyle = "#fff";
+    ctx.stroke();
+    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = "#0284e0";
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(0, 0, dot, 0, Math.PI * 2);
+    ctx.fillStyle = "#009bff";
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  _paintFirstRulers(ctx, s, x, y, ring) {
+    const { left, top, step, count } = this.noteRows;
+    const dx = x - left, dy = y - top;
+    const row = Math.max(1, Math.ceil((dy - 0.00001) / step));
+    const gap = row <= count ? Math.max(0, row * step - dy) : null;
+    const right = ring + 5;
+    ctx.save();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = "#0284c7";
+    // 局部原点为首笔。横尺指向正文左界，竖尺分段量到正文上界和本行底线。
+    const ruler = (length, vertical) => {
+      ctx.save();
+      if (vertical) {
+        ctx.translate(right, 0);
+        ctx.rotate(Math.PI / 2);
+      }
+      const end = length * s;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(end, 0);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      const tick = (pos, size) => {
+        ctx.moveTo(pos, -size);
+        ctx.lineTo(pos, size);
+      };
+      tick(end, 5);
+      if (vertical) tick(0, 5);
+      for (let mm = 1; mm < Math.abs(length); mm++) {
+        if (s >= 4 || mm % 5 === 0) tick(Math.sign(length) * mm * s, mm % 5 === 0 ? 3.5 : 2);
+      }
+      ctx.stroke();
+      ctx.restore();
+    };
+    ruler(-dx, false);
+    ruler(-dy, true);
+    if (gap !== null) {
+      ctx.strokeStyle = "#0d9488";
+      ruler(gap, true);
+    }
+
+    // 数值放在正文上方，纸面旋转时文字保持正向。
+    const angle = this.visualAngleDeg * Math.PI / 180;
+    const [sx, sy] = this.mmToScreen(x, y);
+    ctx.rotate(-angle);
+    ctx.font = '600 12px "Microsoft YaHei UI", sans-serif';
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    const mm = v => (Math.abs(v) < 0.005 ? 0 : v).toFixed(2) + " mm";
+    const a = "距左界 " + mm(dx);
+    const b = "距上界 " + mm(dy);
+    const c = gap === null ? "" : "距下方横线 " + mm(gap);
+    const width = text => ctx.measureText(text).width + 14;
+    const edge = this.showRulers ? 30 : 6;
+    const separation = right + 4;
+    const split = Math.max(edge - sx + width(a) + separation,
+      Math.min(0, this.cssW - sx - Math.max(width(b), width(c)) - separation - 6));
+    const h = c ? 44 : 22;
+    const above = Math.max(2 * s + ring, dy * s * Math.cos(angle)) + 8;
+    const py = sy - above - h >= edge ? -above - h : ring + 10;
+    const label = (text, px, pos, color) => {
+      ctx.beginPath();
+      ctx.roundRect(px, pos, width(text), 21, 5);
+      ctx.fillStyle = "#f0f9ff";
+      ctx.fill();
+      ctx.fillStyle = color;
+      ctx.fillText(text, px + 7, pos + 11);
+    };
+    label(a, split - separation - width(a), py, "#075985");
+    label(b, split + separation, py, "#075985");
+    if (c) label(c, split + separation, py + 23, "#0f766e");
     ctx.restore();
   }
 
